@@ -20,6 +20,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
+import requests
+
 import saved
 import tcg_scraper
 
@@ -50,14 +52,35 @@ def snapshot_card(card):
     saved.record_prices(card["product_id"], printing, language, checked_at, rows)
 
 
+CARD_ATTEMPTS = 2           # whole-card tries, on top of the per-request retries in tcg_scraper
+CARD_RETRY_PAUSE = 10       # seconds
+_TRANSIENT_MARKERS = tuple(f"({c})" for c in tcg_scraper.RETRY_STATUSES)
+
+
+def snapshot_with_retry(card):
+    """snapshot_card(), tried again after a pause if the failure looks transient."""
+    for attempt in range(CARD_ATTEMPTS):
+        try:
+            return snapshot_card(card)
+        except Exception as e:
+            transient = isinstance(e, requests.RequestException) or any(
+                m in str(e) for m in _TRANSIENT_MARKERS)
+            if not transient or attempt == CARD_ATTEMPTS - 1:
+                raise
+            log.info("Transient failure for product %s (%s); retrying", card.get("product_id"), e)
+            time.sleep(CARD_RETRY_PAUSE)
+
+
 def run_once():
     cards = saved.tracked_cards()
     log.info("Price check: %d saved card(s)", len(cards))
     for i, card in enumerate(cards):
         try:
-            snapshot_card(card)
+            snapshot_with_retry(card)
         except Exception as e:  # one bad card must not stop the rest
-            log.warning("Price check failed for product %s: %s", card.get("product_id"), e)
+            log.warning("Price check failed for product %s (printing=%r, language=%s): %s",
+                        card.get("product_id"), card.get("printing"), card.get("language"), e,
+                        exc_info=True)
         if i < len(cards) - 1:
             time.sleep(DELAY_BETWEEN_CARDS)
     try:
@@ -70,7 +93,7 @@ def snapshot_async(card):
     """Called when a card is saved, so its prices show up right away."""
     def work():
         try:
-            snapshot_card(card)
+            snapshot_with_retry(card)
         except Exception as e:
             log.warning("Snapshot of newly saved card %s failed: %s", card.get("product_id"), e)
     threading.Thread(target=work, daemon=True).start()

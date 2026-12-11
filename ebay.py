@@ -27,7 +27,7 @@ What eBay's APIs do and don't offer (checked October 2026):
 Configuration (environment variables):
     EBAY_CLIENT_ID       your Production App ID (Client ID)
     EBAY_CLIENT_SECRET   your Production Cert ID (Client Secret)
-    EBAY_MARKETPLACE_ID  optional, default EBAY_US
+    EBAY_MARKETPLACE_ID  optional, default EBAY_CA
     EBAY_DELIVERY_COUNTRY optional, default CA; where eBay quotes shipping to
     EBAY_DELIVERY_ZIP    optional; eBay ignored a Canadian postal code in testing,
                          so leave it unset
@@ -38,10 +38,19 @@ import copy
 import logging
 import os
 import re
+import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import requests
+
+try:  # optional: without OpenCV the photo check is simply switched off
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None
+    np = None
 
 import pricing
 import tcg_scraper
@@ -132,7 +141,7 @@ def _client_secret():
 
 
 def _marketplace():
-    return os.environ.get("EBAY_MARKETPLACE_ID", "").strip() or "EBAY_US"
+    return os.environ.get("EBAY_MARKETPLACE_ID", "").strip() or "EBAY_CA"
 
 
 def _delivery_zip():
@@ -454,8 +463,11 @@ def _item_to_listing(item, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None)
     pattern = tcg_scraper.foreign_language_pattern(language)
     if pattern.search(f"{title} {item.get('shortDescription') or ''}"):
         return None
-    price_obj = item.get("price") or {}
-    price = _to_usd(price_obj.get("value"), price_obj.get("currency"))
+    # price_obj = item.get("price") or {}
+    # price = _to_usd(price_obj.get("value"), price_obj.get("currency"))
+    # if price is None:
+    #     return None
+    price = _money_usd(item.get("price"))
     if price is None:
         return None
     shipping = None
@@ -475,6 +487,7 @@ def _item_to_listing(item, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None)
         "url": _to_ebay_ca(item.get("itemWebUrl")),
         "seller_country": ((item.get("itemLocation") or {}).get("country") or "").upper(),
         "item_id": item.get("itemId"),
+        "image_url": (item.get("image") or {}).get("imageUrl"),
     }
 
 
@@ -506,7 +519,237 @@ def _item_shipping_usd(item_id):
     return usd
 
 
-def _pick_cheapest(listings):
+# --- photo check (price outliers only) -------------------------------------------
+#
+# Some sellers attach the wrong photo: the title and details match the search,
+# but the picture shows another card. Those listings tend to be the cheapest, so
+# they distort the "lowest price". To catch them without checking every listing:
+#
+#   1. Take the cheapest listing in a condition.
+#   2. If it is not clearly cheaper than the next few listings (see
+#      OUTLIER_DISCOUNT), accept it. No photo is downloaded.
+#   3. If it IS an outlier, compare its first photo with TCGPlayer's scan using
+#      SIFT feature matching + RANSAC (OpenCV, no AI model). Few consistent
+#      matches = a different card, so skip it and look at the next-cheapest.
+#
+# The check fails open: an unreadable photo, a missing OpenCV install, or an
+# in-between match count all keep the listing. Every check is recorded in the
+# "audit" list that the eBay panel shows, with links, for tuning.
+#
+# Settings (environment variables, all optional):
+#   EBAY_IMAGE_CHECK=0          turn the photo check off
+#   EBAY_OUTLIER_DISCOUNT       default 0.30: "outlier" = more than 30% below the
+#                               median of the next OUTLIER_COMPARE_COUNT listings
+#   EBAY_IMAGE_MISMATCH_MAX     default 10: at or below this many matching keypoints the
+#                               photo counts as different artwork. Only the artwork area of
+#                               the scan is matched (not the text), so a regular ex and its
+#                               full-art version differ even with identical text.
+
+IMAGE_CHECK_ENABLED = os.environ.get("EBAY_IMAGE_CHECK", "1").strip() != "0"
+OUTLIER_DISCOUNT = float(os.environ.get("EBAY_OUTLIER_DISCOUNT", "0.30"))
+OUTLIER_COMPARE_COUNT = 3     # compare against the median of this many next-cheapest listings
+MAX_IMAGE_CHECKS = 3          # per condition; after that the current candidate is accepted
+IMAGE_MISMATCH_MAX = int(os.environ.get("EBAY_IMAGE_MISMATCH_MAX", "10"))
+# Where the artwork sits on a card, as fractions (top, bottom, left, right). Excludes the
+# name/HP header, the evolves-from icon, and the ability/attack text below the art.
+ART_REGION = (0.20, 0.54, 0.10, 0.90)
+MIN_PHOTO_SIDE = 450      # smaller photos are too coarse to judge (the listing is kept)
+MIN_REF_KEYPOINTS = 15    # artwork with fewer features (flat color) can't be judged (kept)
+IMAGE_CACHE_TTL_SECONDS = 24 * 60 * 60
+REFERENCE_IMAGE_URL = "https://tcgplayer-cdn.tcgplayer.com/product/{product_id}_400w.jpg"
+
+_ref_cache = {}    # product_id -> (keypoint coordinates, descriptors)
+_image_cache = {}  # (product_id, item_id) -> {"ts", "inliers"}
+
+
+def _image_check_available():
+    return IMAGE_CHECK_ENABLED and cv2 is not None
+
+
+def image_check_status():
+    """'on', or a short reason the photo check can't run (shown in the eBay panel)."""
+    if not IMAGE_CHECK_ENABLED:
+        return "turned off (EBAY_IMAGE_CHECK=0)"
+    if cv2 is None:
+        return "off: OpenCV (opencv-python-headless) isn't installed on this server"
+    return "on"
+
+
+def _fetch_gray(url, max_side):
+    r = requests.get(url, timeout=10)
+    r.raise_for_status()
+    img = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise ValueError("not an image")
+    scale = max_side / max(img.shape)
+    if scale < 1:
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    return img
+
+
+def _large_image_urls(url):
+    """
+    Browse API summaries usually give a small thumbnail (.../s-l225.jpg). eBay's
+    image host serves other sizes by changing that number, so try a bigger one
+    first and fall back to the URL as given.
+    """
+    big = re.sub(r"/s-l\d+(\.\w+)$", r"/s-l800\1", url)
+    return [big, url] if big != url else [url]
+
+
+def _reference_features(product_id):
+    """
+    SIFT features of the ARTWORK area of TCGPlayer's scan only. Cards of the same
+    Pokemon share their frame, name, HP and attack text, so matching the whole card
+    would call them the same; the artwork is what tells a regular ex from its
+    full-art version. Returns (keypoint coordinates, descriptors, crop shape).
+    """
+    hit = _ref_cache.get(product_id)
+    if hit is None:
+        card_img = _fetch_gray(REFERENCE_IMAGE_URL.format(product_id=product_id), 800)
+        h, w = card_img.shape
+        y0, y1, x0, x1 = ART_REGION
+        art = card_img[int(h * y0):int(h * y1), int(w * x0):int(w * x1)]
+        scale = 500 / max(art.shape)
+        if scale < 1:
+            art = cv2.resize(art, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        kp, des = cv2.SIFT_create(nfeatures=1500).detectAndCompute(art, None)
+        pts = np.float32([k.pt for k in kp]).reshape(-1, 1, 2) if kp else None
+        hit = (pts, des, art.shape)
+        if len(_ref_cache) > 500:
+            _ref_cache.clear()
+        _ref_cache[product_id] = hit
+    return hit
+
+
+def _count_inliers(ref, img):
+    """
+    How many keypoints of the scan's artwork match the photo AND agree on one
+    perspective transform that places the artwork as a sensible quadrilateral
+    (convex, plausible size and shape). Dozens = same artwork; ~0 = different art.
+    None when the photo is too small or has too little detail to say.
+    """
+    ref_pts, ref_des, (rh, rw) = ref
+    if ref_pts is None or ref_des is None or len(ref_pts) < MIN_REF_KEYPOINTS:
+        return None
+    if max(img.shape) < MIN_PHOTO_SIDE:
+        return None
+    kp, des = cv2.SIFT_create(nfeatures=1500).detectAndCompute(img, None)
+    if des is None or len(kp) < 8:
+        return None
+    pairs = cv2.BFMatcher().knnMatch(ref_des, des, k=2)
+    good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < 0.72 * p[1].distance]
+    if len(good) < 8:
+        return len(good)
+    src = np.float32([ref_pts[m.queryIdx][0] for m in good]).reshape(-1, 1, 2)
+    dst = np.float32([kp[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    H, mask = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+    if H is None:
+        return 0
+    # RANSAC can always fit a transform through a few random matches; a real match
+    # maps the artwork box onto a convex, reasonably sized, not-too-skewed shape.
+    quad = cv2.perspectiveTransform(
+        np.float32([[0, 0], [rw, 0], [rw, rh], [0, rh]]).reshape(-1, 1, 2), H).reshape(4, 2)
+    area = cv2.contourArea(quad)
+    sides = [np.linalg.norm(quad[i] - quad[(i + 1) % 4]) for i in range(4)]
+    img_area = img.shape[0] * img.shape[1]
+    if (not cv2.isContourConvex(quad.astype(np.float32)) or area < 0.01 * img_area
+            or area > 1.5 * img_area or max(sides) / max(min(sides), 1e-6) > 5):
+        return 0
+    return int(mask.sum())
+
+
+def _photo_inliers(listing, card):
+    """Inlier count for the listing's first photo vs the card's scan (cached); None = unknown."""
+    key = (card["product_id"], listing.get("item_id"))
+    hit = _image_cache.get(key)
+    if hit and (time.time() - hit["ts"]) < IMAGE_CACHE_TTL_SECONDS:
+        return hit["inliers"]
+    url = listing.get("image_url")
+    if not url:
+        return None
+    try:
+        ref = _reference_features(card["product_id"])
+        img = None
+        for candidate_url in _large_image_urls(url):
+            try:
+                img = _fetch_gray(candidate_url, 900)
+                break
+            except Exception:
+                continue
+        if img is None:
+            return None
+        inliers = _count_inliers(ref, img)
+    except Exception as e:
+        log.warning("Photo check failed for %s: %s", listing.get("item_id"), e)
+        return None  # not cached, so a later lookup can retry
+    if len(_image_cache) > 5000:
+        _image_cache.clear()
+    _image_cache[key] = {"ts": time.time(), "inliers": inliers}
+    return inliers
+
+
+def _outlier_reference(listing, others):
+    """
+    The median total of the next-cheapest listings if `listing` is more than
+    OUTLIER_DISCOUNT below it, else None (not an outlier, or nothing to compare to).
+    """
+    totals = [o["lowest_total"] for o in others[:OUTLIER_COMPARE_COUNT]]
+    if not totals:
+        return None
+    median = statistics.median(totals)
+    return median if listing["lowest_total"] < median * (1 - OUTLIER_DISCOUNT) else None
+
+
+def _first_verified(ordered, label, card, audit):
+    """
+    Walk the listings cheapest-first and return the first one that is either not
+    a price outlier or whose photo matches the card. None if every candidate
+    was excluded.
+    """
+    def not_checked(listing, why, median=None):
+        if audit is not None and card is not None and _image_check_available():
+            audit.append({
+                "condition": label, "verdict": "skipped", "inliers": None, "reason": why,
+                "next_median": round(median, 2) if median else None,
+                "listing": {k: listing.get(k) for k in (
+                    "title", "url", "image_url", "item_id", "lowest_total", "seller_country")},
+            })
+        return listing
+
+    checks = 0
+    for i, listing in enumerate(ordered):
+        if card is None or audit is None or not _image_check_available():
+            return listing
+        if checks >= MAX_IMAGE_CHECKS:
+            return not_checked(listing, f"check limit reached ({MAX_IMAGE_CHECKS} per condition)")
+        others = ordered[i + 1:]
+        totals = [o["lowest_total"] for o in others[:OUTLIER_COMPARE_COUNT]]
+        if not totals:
+            return not_checked(listing, "no other listings to compare against")
+        median = statistics.median(totals)
+        if not listing["lowest_total"] < median * (1 - OUTLIER_DISCOUNT):
+            return not_checked(listing, f"not a price outlier (needs to be over {OUTLIER_DISCOUNT:.0%} "
+                                        f"below the next listings)", median)
+        checks += 1
+        inliers = _photo_inliers(listing, card)
+        excluded = inliers is not None and inliers <= IMAGE_MISMATCH_MAX
+        log.info("Photo check %s (%s): %s inliers -> %s", listing.get("item_id"), label,
+                 inliers, "excluded" if excluded else "kept")
+        audit.append({
+            "condition": label,
+            "verdict": "excluded" if excluded else "kept",
+            "inliers": inliers,
+            "next_median": round(median, 2),
+            "listing": {k: listing.get(k) for k in (
+                "title", "url", "image_url", "item_id", "lowest_total", "seller_country")},
+        })
+        if not excluded:
+            return listing
+    return None
+
+
+def _pick_cheapest(listings, label="", card=None, audit=None):
     """
     The cheapest listing (price + shipping) from one condition's candidates.
     A listing whose shipping search didn't return is priced with $0 shipping at
@@ -530,14 +773,24 @@ def _pick_cheapest(listings):
         pool.append(top)
         pool.sort(key=lambda l: l["lowest_total"])
     known = [l for l in pool if l["shipping_known"]]
-    if known:
-        return known[0]
-    rest = unpriced + pool
-    return min(rest, key=lambda l: l["lowest_total"]) if rest else None
+    ordered = sorted(known or (unpriced + pool), key=lambda l: l["lowest_total"])
+    return _first_verified(ordered, label, card, audit)
 
 
-def _finalize(pools):
-    return {label: _pick_cheapest(items) for label, items in pools.items()}
+def _finalize(pools, card=None):
+    """
+    Picks the cheapest (photo-verified) listing per condition. Returns
+    (by_condition, audit), where audit lists every listing the photo check
+    looked at, so the results page can show what was excluded.
+    """
+    audit = []
+    labels = list(pools)
+    with ThreadPoolExecutor(max_workers=len(labels) or 1) as ex:
+        futures = {label: ex.submit(_pick_cheapest, pools[label], label, card, audit)
+                   for label in labels}
+        by_condition = {label: f.result() for label, f in futures.items()}
+    audit.sort(key=lambda a: (CONDITION_ORDER.index(a["condition"]), a["listing"]["lowest_total"]))
+    return by_condition, audit
 
 
 # --- searching ---------------------------------------------------------------------
@@ -585,7 +838,7 @@ def _search_condition_value(base, entry, language=tcg_scraper.DEFAULT_LANGUAGE):
     return _search(params, PER_CONDITION_LIMIT)
 
 
-def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None):
+def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=None):
     base = {
         "q": query,
         "category_ids": CCG_CATEGORY_ID,
@@ -621,33 +874,38 @@ def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None):
                 if listing:
                     pools[bucket].append(listing)
         if succeeded:
-            return {"by_condition": _finalize(pools), "approximate": False, "query": query,
-                    "condition_values": condition_values}
+            by_condition, audit = _finalize(pools, card)
+            return {"by_condition": by_condition, "approximate": False, "query": query,
+                    "condition_values": condition_values, "image_audit": audit}
 
     # Fallback: one price-sorted search, conditions guessed from titles.
     for item in _search(base, FALLBACK_LIMIT):
         listing = _item_to_listing(item, language, printing)
         if listing:
             pools[_classify_title(listing["title"])].append(listing)
-    return {"by_condition": _finalize(pools), "approximate": True, "query": query, "condition_values": {}}
+    by_condition, audit = _finalize(pools, card)
+    return {"by_condition": by_condition, "approximate": True, "query": query,
+            "condition_values": {}, "image_audit": audit}
 
 
 _cache = {}  # (marketplace, query, language) -> {"ts": float, "data": dict}
 
 
-def get_lowest_listings(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None):
+def get_lowest_listings(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=None):
     """
     Returns {"by_condition": {label: listing-or-None}, "approximate": bool, "query": str,
-             "condition_values": {label: [eBay's Card Condition wording]}}.
+             "condition_values": {label: [eBay's Card Condition wording]},
+             "image_audit": [one entry per listing the photo check looked at]}.
+    `card` (a dict with product_id) enables the photo check.
     Raises EbayNotConfigured / EbayError. Cached for CACHE_TTL_SECONDS.
     """
     if not is_configured():
         raise EbayNotConfigured("EBAY_CLIENT_ID / EBAY_CLIENT_SECRET are not set.")
     language = tcg_scraper.resolve_language(language)
-    key = (_marketplace(), query, language, printing)
+    key = (_marketplace(), query, language, printing, (card or {}).get("product_id"))
     hit = _cache.get(key)
     if hit and (time.time() - hit["ts"]) < CACHE_TTL_SECONDS:
         return copy.deepcopy(hit["data"])
-    data = _lookup(query, language, printing)
+    data = _lookup(query, language, printing, card)
     _cache[key] = {"ts": time.time(), "data": copy.deepcopy(data)}
     return data
