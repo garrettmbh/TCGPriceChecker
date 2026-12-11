@@ -254,6 +254,34 @@ def _reset_shared_session():
         _shared["session"] = None
 
 
+# TCGPlayer's gateway sometimes answers 429/502/503/504 (an HTML error page)
+# or drops the connection. Those are usually gone a few seconds later, so
+# retry them instead of failing the whole lookup (a 504 on listings page 4
+# used to throw away pages 1-3 and the entire card).
+RETRY_STATUSES = (429, 502, 503, 504)
+POST_ATTEMPTS = 3
+POST_BACKOFF_SECONDS = 2.0
+
+
+def _post_with_retry(session, url, **kwargs):
+    """session.post(), retried with a growing pause on transient failures.
+    Returns the last response (even if still a 5xx) so callers keep their
+    existing status handling; re-raises the last network error."""
+    for attempt in range(POST_ATTEMPTS):
+        last = attempt == POST_ATTEMPTS - 1
+        try:
+            resp = session.post(url, **kwargs)
+        except requests.RequestException as e:
+            if last:
+                raise
+            log.info("POST %s failed (%s); retrying", url, e)
+        else:
+            if resp.status_code not in RETRY_STATUSES or last:
+                return resp
+            log.info("POST %s returned %s; retrying", url, resp.status_code)
+        time.sleep(POST_BACKOFF_SECONDS * (attempt + 1))
+
+
 def build_query(name, set_name=None, card_number=None):
     """Combine the description fields into one search string."""
     parts = [name]
@@ -929,7 +957,7 @@ def get_current_listings(product_id, printing_filter=None, language=DEFAULT_LANG
             # rejected we fall back to unfiltered requests plus the
             # client-side check below.
             payload["filters"]["term"]["printing"] = _printing_names(printing_filter)
-        return s.post(url, json=payload, timeout=15)
+        return _post_with_retry(s, url, json=payload, timeout=15)
  
     server_filtered = bool(printing_filter)
     resp = fetch_page(0, server_filtered)

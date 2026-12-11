@@ -38,6 +38,44 @@
   </tbody>
 </table>
 
+{% if image_check_status is defined and image_check_status != 'on' %}
+  <div class="notice">Photo check is {{ image_check_status }}.</div>
+{% endif %}
+{% if image_audit %}
+  {% set excluded = image_audit|selectattr('verdict', 'equalto', 'excluded')|list %}
+  {% set kept = image_audit|selectattr('verdict', 'equalto', 'kept')|list %}
+  <details class="notice" style="margin-bottom:16px">
+    <summary>Photo check: {{ excluded|length }} excluded, {{ kept|length }} kept, {{ image_audit|length - excluded|length - kept|length }} not checked</summary>
+    <p style="font-size:.85em;opacity:.8;margin:8px 0">
+      Each condition's winner is listed. Only price outliers (the cheapest listing when it is well below the next few) get their first photo
+      compared with the TCGPlayer scan. <em>Matches</em> = keypoints that agree with the scan; at or below
+      {{ image_match_max }} counts as a different card, "?" means the photo couldn't be read (kept).
+      Totals are CAD + tax, like the table above.
+    </p>
+    <table>
+      <thead>
+        <tr><th>Condition</th><th>Result</th><th>Total</th><th>Next listings</th><th>Matches</th><th>Open</th></tr>
+      </thead>
+      <tbody>
+        {% for a in image_audit %}
+          {% set cc = 'cond-' ~ (a.condition.split(' /')[0]|lower|replace(' ', '-')) %}
+          <tr>
+            <td class="{{ cc }}">{{ a.condition }}</td>
+            <td>{{ {'excluded': 'Excluded', 'kept': 'Kept', 'skipped': 'Not checked'}[a.verdict] }}</td>
+            <td class="total-value">${{ "%.2f"|format(a.total) }}</td>
+            <td>{% if a.next_median_total %}~${{ "%.2f"|format(a.next_median_total) }}{% else %}&mdash;{% endif %}</td>
+            <td>{% if a.verdict == 'skipped' %}<span style="font-size:.85em;opacity:.8">{{ a.reason }}</span>{% else %}{{ a.inliers if a.inliers is not none else '?' }}{% endif %}</td>
+            <td>
+              {% if a.listing.url %}<a href="{{ a.listing.url }}" target="_blank" rel="noopener" title="{{ a.listing.title }}">Listing &#8599;</a>{% endif %}
+              {% if a.listing.image_url %}&middot; <a href="{{ a.listing.image_url }}" target="_blank" rel="noopener">Photo &#8599;</a>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+{% endif %}
+
 <h3 class="section-title">Recent sales</h3>
 <table class="sold-table">
   <thead>

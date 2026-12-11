@@ -134,6 +134,40 @@ What to expect:
   description.
 - **Quota.** eBay's default is 5,000 calls/day per app.
 
+## eBay photo check (optional)
+
+Some eBay sellers attach the wrong photo: the title matches your search but the
+picture shows a different card. To keep those from setting the "lowest price",
+the eBay tab compares photos for **price outliers only**:
+
+1. For each condition, the cheapest listing is compared with the median of the
+   next three. If it is not more than 30% cheaper, it is accepted as is (no photo
+   is downloaded).
+2. If it is an outlier, its first photo is compared with the ARTWORK area of TCGPlayer's scan (not the
+   text, so a regular ex and its full-art version don't match) using
+   OpenCV SIFT feature matching + RANSAC (no AI model, no API key). A real photo
+   of the same card gives dozens of matching keypoints at any angle; a different
+   artwork gives about zero. At or below `EBAY_IMAGE_MISMATCH_MAX` the listing is
+   skipped and the next-cheapest is considered (up to 3 checks per condition).
+3. It fails open: unreadable photos, too little detail, or an in-between count keep
+   the listing.
+
+Open **Photo check** under the listings table to see every listing it examined
+(excluded or kept) with the match count, the total, a link to the listing and a
+link to the photo it used. Use it to confirm nothing real is being dropped and to
+tune the numbers.
+
+Needs `opencv-python-headless` and `numpy` in `requirements.txt`; if OpenCV isn't
+installed the check is silently off. Environment variables (all optional):
+
+- `EBAY_IMAGE_CHECK=0` - turn the photo check off
+- `EBAY_OUTLIER_DISCOUNT` - default `0.30`
+- `EBAY_IMAGE_MISMATCH_MAX` - default `10`
+
+Photos come from the Browse API as thumbnails, so the code asks eBay's image host
+for a larger size (`s-l800`), falling back to the thumbnail. Matching counts are
+logged at INFO level ("Photo check ...") too.
+
 ## A few things worth knowing
 
 - **Terms of Service**: TCGPlayer's ToS restricts automated scraping of

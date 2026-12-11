@@ -329,11 +329,12 @@ def card_ebay_panel(product_id):
     query = shell["ebay_query_text"]
 
     listings = {label: None for label in ebay.CONDITION_ORDER}
-    ebay_error, approximate, condition_values = None, False, {}
+    ebay_error, approximate, condition_values, audit = None, False, {}, []
     try:
-        data = ebay.get_lowest_listings(query, language, printing)
+        data = ebay.get_lowest_listings(query, language, printing, candidate)
         listings, approximate = data["by_condition"], data["approximate"]
         condition_values = data.get("condition_values") or {}
+        audit = data.get("image_audit") or []
     except ebay.EbayNotConfigured:
         ebay_error = ("eBay isn't set up yet. Add the EBAY_CLIENT_ID and "
                       "EBAY_CLIENT_SECRET environment variables (see the README).")
@@ -342,11 +343,20 @@ def card_ebay_panel(product_id):
 
     rate = pricing.get_usd_to_cad_rate()
     listings = pricing.enrich_listings(listings, rate, tax_rate_for=ebay.tax_rate_for_listing)
+    # Same Total (CAD + tax by seller country) the table shows, for the photo-check list.
+    for a in audit:
+        l = a["listing"]
+        tax = ebay.tax_rate_for_listing(l)
+        a["total"] = pricing.usd_to_totals(l["lowest_total"], rate, tax)["total"]
+        a["next_median_total"] = (pricing.usd_to_totals(a["next_median"], rate, tax)["total"]
+                                  if a.get("next_median") else None)
 
     shell["sold_links"] = ebay.sold_search_urls(query, condition_values, language)
     return render_template(
         "_ebay_panel.html", loading=False, listings=listings, fx_rate=rate,
-        ebay_error=ebay_error, ebay_approximate=approximate, language=language, **shell)
+        ebay_error=ebay_error, ebay_approximate=approximate, language=language,
+        image_audit=audit, image_match_max=ebay.IMAGE_MISMATCH_MAX,
+        image_check_status=ebay.image_check_status(), **shell)
 
 
 @app.route("/", methods=["GET"])

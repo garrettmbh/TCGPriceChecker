@@ -184,7 +184,8 @@ def list_cards(username):
 def tracked_cards():
     """Every distinct (product, printing, language) saved by any account."""
     with closing(_connect()) as conn:
-        rows = _execute(conn, "SELECT DISTINCT product_id, printing, language FROM saved_cards").fetchall()
+        rows = _execute(conn, "SELECT DISTINCT product_id, printing, language FROM saved_cards "
+            "ORDER BY product_id, printing, language").fetchall()
     return [dict(r) for r in rows]
 
 
