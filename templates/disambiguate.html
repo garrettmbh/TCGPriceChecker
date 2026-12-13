@@ -1,3 +1,4 @@
+{# version: 2026-12-13 | 8902afa4 -#}
 <!doctype html>
 <html lang="en">
 <head>
@@ -14,7 +15,12 @@
     </div>
     <h1>Multiple matches</h1>
     <div class="subtitle">Pick the exact card you meant.</div>
-    {% if search_note %}<div class="notice">{{ search_note }}</div>{% endif %}
+    <div class="notice" id="search-note" {% if not search_note %}hidden{% endif %}>{{ search_note or '' }}</div>
+
+    {% if hidden_count or unchecked_count or more_url %}
+      <div class="notice" id="print-note" data-label="{{ printing_label }}"
+           data-hidden="{{ hidden_count or 0 }}" data-unchecked="{{ unchecked_count or 0 }}" hidden></div>
+    {% endif %}
 
     <div class="sort-bar">
       <label for="sort">Sort by</label>
@@ -27,24 +33,24 @@
     </div>
 
     <div class="candidate-list">
-      {% for c in candidates %}
-        <a class="candidate"
-           data-price="{{ c.market_total if c.market_total else '' }}"
-           data-release="{{ c.set_release_ord if c.set_release_ord is not none else '' }}"
-           data-set="{{ c.set_id if c.set_id is not none else '' }}"
-           data-number="{{ c.number }}"
-           href="{{ url_for('card_detail', product_id=c.product_id, name=c.name, set_name=c.set_name, card_number=c.number, printing=(c.matched_printing or printing), language=language, rarity=c.rarity, market_price=c.market_price, set_id=c.set_id) }}">
-          <img src="{{ c.image_url }}" alt="{{ c.name }}" onerror="this.style.visibility='hidden'">
-          <div class="info">
-            <div class="name">{{ c.name }}{% if c.number %} — #{{ c.number }}{% endif %}</div>
-            <div class="set">{{ c.set_name }}{% if c.set_release %} ({{ c.set_release }}){% endif %}{% if c.rarity %} · {{ c.rarity }}{% endif %}</div>
-          </div>
-          <div class="price" {% if c.market_price %}title="TCGPlayer market price ${{ '%.2f'|format(c.market_price) }} USD, converted to CAD plus 8.75% tax"{% endif %}>
-            {% if c.market_total %}${{ "{:,.2f}".format(c.market_total) }}{% else %}&mdash;{% endif %}
-          </div>
-        </a>
-      {% endfor %}
+      {% include "_candidates.html" %}
     </div>
+
+    {% if more_url %}
+      <div id="more" data-url="{{ more_url }}" data-full="{{ full_url }}" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="more-text">Loading results&hellip;</span>
+      </div>
+    {% endif %}
+    <style>
+      #more { display: flex; justify-content: center; align-items: center; gap: 10px; padding: 18px 0; opacity: .8; }
+      #more[hidden], #print-note[hidden], #search-note[hidden] { display: none; }
+      .spinner[hidden] { display: none; }
+      .spinner { width: 18px; height: 18px; border: 2px solid rgba(128,128,128,.35);
+        border-top-color: currentColor; border-radius: 50%; animation: spin .8s linear infinite; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+    </style>
 
     <script>
       // Sorts the list in the browser, so changing the order is instant and
@@ -98,8 +104,107 @@
 
         select.addEventListener("change", apply);
         apply();
+
+        // Fetch the remaining pages one at a time and merge them into the list.
+        var note = document.getElementById("print-note");
+        var more = document.getElementById("more");
+        var hidden = note ? +note.dataset.hidden : 0;
+        var unchecked = note ? +note.dataset.unchecked : 0;
+        var seen = {};
+        items.forEach(function (el) { seen[el.dataset.id] = true; });
+
+        function paintNote() {
+          if (!note) return;
+          var parts = [];
+          if (hidden) parts.push("Showing only cards with a " + note.dataset.label + " printing (" + hidden + " hidden).");
+          if (unchecked) parts.push("Couldn't check the printings of " + unchecked + ", so they're included.");
+          note.textContent = parts.join(" ");
+          note.hidden = !parts.length;
+        }
+
+        function addCards(j) {
+          var box = document.createElement("div");
+          box.innerHTML = j.html;
+          var added = false;
+          Array.prototype.slice.call(box.children).forEach(function (el) {
+            if (seen[el.dataset.id]) return;
+            seen[el.dataset.id] = true;
+            el.dataset.index = items.length;
+            items.push(el);
+            added = true;
+          });
+          if (added) apply();
+          hidden += j.hidden;
+          unchecked += j.unchecked;
+          paintNote();
+          if (j.note) {
+            var searchNote = document.getElementById("search-note");
+            searchNote.textContent = j.note;
+            searchNote.hidden = false;
+          }
+        }
+
+        function finish(j) {
+          if (j.next_url) loadMore(j.next_url);
+          // Nothing found: run the full search. One card: go straight to it.
+          else if (!items.length) location.replace(more.dataset.full);
+          else if (items.length === 1) location.replace(items[0].href);
+          else more.hidden = true;
+        }
+
+        // Reads the response line by line, so each batch of cards is shown
+        // as soon as the server sends it.
+        function readLines(response) {
+          var reader = response.body.getReader(), decoder = new TextDecoder();
+          var buffer = "", end = null;
+          function handle(line) {
+            if (!line) return;
+            var j = JSON.parse(line);
+            if (j.error) throw new Error(j.error);
+            if (j.done) end = j; else addCards(j);
+          }
+          function step() {
+            return reader.read().then(function (chunk) {
+              buffer += decoder.decode(chunk.value, { stream: !chunk.done });
+              var lines = buffer.split("\n");
+              buffer = lines.pop();
+              lines.forEach(handle);
+              if (!chunk.done) return step();
+              if (!end) throw new Error("Response cut off");
+              finish(end);
+            });
+          }
+          return step();
+        }
+
+        function loadMore(url) {
+          fetch(url, { credentials: "same-origin" })
+            .then(function (r) {
+              if (r.redirected) { location.reload(); return null; }  // session expired
+              if (!r.ok) throw new Error("HTTP " + r.status);
+              return readLines(r);
+            })
+            .catch(function () {
+              more.querySelector(".spinner").hidden = true;
+              var text = document.getElementById("more-text");
+              text.textContent = "Couldn't load results. ";
+              var retry = document.createElement("a");
+              retry.href = "#";
+              retry.textContent = "Retry";
+              retry.onclick = function (e) {
+                e.preventDefault();
+                more.querySelector(".spinner").hidden = false;
+                text.textContent = "Loading results\u2026";
+                loadMore(url);
+              };
+              text.appendChild(retry);
+            });
+        }
+        paintNote();
+        if (more) loadMore(more.dataset.url);
       })();
     </script>
   </div>
+  {% include "_footer.html" %}
 </body>
 </html>

@@ -1,3 +1,4 @@
+# version: 2026-12-11 | b4c4adc4
 """
 check_listing.py -- find out why one eBay listing isn't showing up as the
 cheapest in the app's eBay tab.

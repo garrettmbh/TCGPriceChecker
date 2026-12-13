@@ -1,3 +1,4 @@
+# version: 2026-12-12 | cf87d636
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1

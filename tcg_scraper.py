@@ -1,3 +1,4 @@
+# version: 2026-12-13 | 36889913
 """
 tcg_scraper.py
  
@@ -300,82 +301,95 @@ SEARCH_MAX_PAGES_BROWSE = 10  # no name (e.g. a whole set): up to 240
 def _search_once(session, query, language=DEFAULT_LANGUAGE, max_pages=SEARCH_MAX_PAGES,
                  printing=None):
     """Run one search query (paged) and return candidate dicts."""
-    lang = LANGUAGE_SETTINGS[resolve_language(language)]
     candidates, seen_ids = [], set()
     for page in range(max_pages):
-        term = {"productLineName": [lang["product_line"]], "productTypeName": ["Cards"]}
-        listing_term = {"sellerStatus": "Live", "channelId": 0, "language": [lang["listing_language"]]}
-        if printing:
-            # Confirmed from the website's request for ?Printing=Holofoil: the
-            # filter goes in listingSearch.filters.term.printing, as a list.
-            listing_term["printing"] = _printing_names(printing)
-        payload = {
-            "algorithm": "sales_exp_fields_experiment",
-            "from": page * SEARCH_PAGE_SIZE,
-            "size": SEARCH_PAGE_SIZE,
-            "filters": {
-                # Pokemon (or Pokemon Japan) *cards* only (no sealed product,
-                # accessories, etc.)
-                "term": term,
-                "range": {},
-                "match": {},
-            },
-            "listingSearch": {
-                "context": {"cart": {"packages": {}}},
-                "filters": {
-                    "term": listing_term,
-                    "range": {"quantity": {"gte": 1}},
-                    "exclude": {"channelExclusion": 0},
-                },
-            },
-            "context": {"cart": {"packages": {}}, "shippingCountry": "US"},
-            "settings": {"useFuzzySearch": True, "didYouMean": {}},
-            "sort": {"field": "market-price", "order": "desc"},
-        }
-        params = {"q": query, "isList": "false", "mpfev": "5580"}
-        resp = session.post(SEARCH_URL, params=params, json=payload, timeout=15)
-        if resp.status_code != 200:
-            raise TCGScraperError(
-                f"Search request failed ({resp.status_code}). "
-                f"TCGPlayer's search endpoint or payload shape may have changed. "
-                f"Response body: {resp.text[:800]}"
-            )
-        data = resp.json()
-        try:
-            block = data["results"][0]
-            results = block["results"]
-        except (KeyError, IndexError, TypeError):
-            raise TCGScraperError(
-                "Unexpected search response shape from TCGPlayer — "
-                "the API contract likely changed. Raw keys: " + str(list(data.keys()))
-            )
- 
-        for r in results:
-            # productId can arrive as an int, a float (480498.0), or a
-            # {"parsedValue": ...} object; downstream URLs need a plain int.
-            product_id = int(_unwrap_number(r.get("productId")))
-            if not product_id or product_id in seen_ids:
-                continue
-            seen_ids.add(product_id)
-            candidates.append({
-                "product_id": product_id,
-                "name": r.get("productName", ""),
-                "set_name": r.get("setName", ""),
-                "number": (r.get("customAttributes") or {}).get("number", ""),
-                "rarity": r.get("rarityName", ""),
-                # For the picker page's sort dropdown.
-                "market_price": _optional_number(r.get("marketPrice")),
-                "set_id": (lambda n: int(n) if n else None)(_optional_number(r.get("setId"))),
-                "image_url": f"https://tcgplayer-cdn.tcgplayer.com/product/{product_id}_200w.jpg",
-                "url": PRODUCT_PAGE_URL.format(product_id=product_id),
-            })
- 
-        total = _unwrap_number(block.get("totalResults", 0))
-        if len(results) < SEARCH_PAGE_SIZE or (total and (page + 1) * SEARCH_PAGE_SIZE >= total):
+        batch, more = _search_page(session, query, language, page, printing)
+        for c in batch:
+            if c["product_id"] not in seen_ids:
+                seen_ids.add(c["product_id"])
+                candidates.append(c)
+        if not more:
             break
     return candidates
+
+
+def _search_page(session, query, language, page, printing=None):
+    """One page of search results. Returns (candidates, has_more_pages)."""
+    lang = LANGUAGE_SETTINGS[resolve_language(language)]
+    candidates, seen_ids = [], set()
+    term = {"productLineName": [lang["product_line"]], "productTypeName": ["Cards"]}
+    listing_term = {"sellerStatus": "Live", "channelId": 0, "language": [lang["listing_language"]]}
+    if printing:
+        # Confirmed from the website's request for ?Printing=Holofoil: the
+        # filter goes in listingSearch.filters.term.printing, as a list.
+        listing_term["printing"] = _printing_names(printing)
+    payload = {
+        "algorithm": "sales_exp_fields_experiment",
+        "from": page * SEARCH_PAGE_SIZE,
+        "size": SEARCH_PAGE_SIZE,
+        "filters": {
+            # Pokemon (or Pokemon Japan) *cards* only (no sealed product,
+            # accessories, etc.)
+            "term": term,
+            "range": {},
+            "match": {},
+        },
+        "listingSearch": {
+            "context": {"cart": {"packages": {}}},
+            "filters": {
+                "term": listing_term,
+                "range": {"quantity": {"gte": 1}},
+                "exclude": {"channelExclusion": 0},
+            },
+        },
+        "context": {"cart": {"packages": {}}, "shippingCountry": "US"},
+        "settings": {"useFuzzySearch": True, "didYouMean": {}},
+        "sort": {"field": "market-price", "order": "desc"},
+    }
+    params = {"q": query, "isList": "false", "mpfev": "5580"}
+    resp = session.post(SEARCH_URL, params=params, json=payload, timeout=15)
+    if resp.status_code != 200:
+        raise TCGScraperError(
+            f"Search request failed ({resp.status_code}). "
+            f"TCGPlayer's search endpoint or payload shape may have changed. "
+            f"Response body: {resp.text[:800]}"
+        )
+    data = resp.json()
+    try:
+        block = data["results"][0]
+        results = block["results"]
+    except (KeyError, IndexError, TypeError):
+        raise TCGScraperError(
+            "Unexpected search response shape from TCGPlayer — "
+            "the API contract likely changed. Raw keys: " + str(list(data.keys()))
+        )
  
- 
+    for r in results:
+        # productId can arrive as an int, a float (480498.0), or a
+        # {"parsedValue": ...} object; downstream URLs need a plain int.
+        product_id = int(_unwrap_number(r.get("productId")))
+        if not product_id or product_id in seen_ids:
+            continue
+        seen_ids.add(product_id)
+        candidates.append({
+            "product_id": product_id,
+            "name": r.get("productName", ""),
+            "set_name": r.get("setName", ""),
+            "number": (r.get("customAttributes") or {}).get("number", ""),
+            "rarity": r.get("rarityName", ""),
+            # For the picker page's sort dropdown.
+            "market_price": _optional_number(r.get("marketPrice")),
+            "set_id": (lambda n: int(n) if n else None)(_optional_number(r.get("setId"))),
+            "image_url": f"https://tcgplayer-cdn.tcgplayer.com/product/{product_id}_200w.jpg",
+            "url": PRODUCT_PAGE_URL.format(product_id=product_id),
+        })
+
+    total = _unwrap_number(block.get("totalResults", 0))
+    more = not (len(results) < SEARCH_PAGE_SIZE
+                or (total and (page + 1) * SEARCH_PAGE_SIZE >= total))
+    return candidates, more
+
+
 def _norm_number(value):
     """'004/102' -> '4', '4' -> '4', 'TG05/TG30' -> 'tg05'."""
     n = str(value or "").split("/")[0].strip().lower()
@@ -599,7 +613,8 @@ def get_product_printings(product_id, session=None, candidate=None, language=DEF
         "context": {"cart": {"packages": {}}, "shippingCountry": "US"},
     }
     s = session or _session()
-    resp = s.post(LISTINGS_URL.format(product_id=product_id), json=payload, timeout=15)
+    url = LISTINGS_URL.format(product_id=product_id)
+    resp = _post_with_retry(s, url, json=payload, timeout=15)
     if resp.status_code != 200:
         raise TCGScraperError(f"Printings check failed ({resp.status_code}) for product {product_id}.")
     try:
@@ -611,8 +626,21 @@ def get_product_printings(product_id, session=None, candidate=None, language=DEF
     seen = {r["printing"] for r in rows if r.get("printing")}
     if not facet and len(rows) >= LISTINGS_PAGE_SIZE:
         # No printing breakdown and a full page of results: a printing that only
-        # appears beyond the cheapest listings can't be ruled out.
-        raise TCGScraperError(f"Can't rule out printings for product {product_id}.")
+        # appears beyond the cheapest listings can't be ruled out from this page.
+        # Ask for the wanted printing directly instead.
+        names = _printing_names(printing_filter)
+        if not names:
+            raise TCGScraperError(f"Can't rule out printings for product {product_id}.")
+        payload["filters"]["term"]["printing"] = names
+        resp = _post_with_retry(s, url, json=payload, timeout=15)
+        if resp.status_code != 200:
+            raise TCGScraperError(f"Printing check failed ({resp.status_code}) for product {product_id}.")
+        try:
+            matches = resp.json()["results"][0].get("results") or []
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise TCGScraperError(f"Unexpected listings response for product {product_id}.")
+        # Not cached: this answers for the wanted printing only, not the full list.
+        return seen | {r["printing"] for r in matches if r.get("printing")}
     found = facet | seen
     if not found and candidate is not None:
         # No live listings: ask TCGPlayer's catalog instead.
@@ -772,6 +800,102 @@ def find_candidates(name, set_name=None, card_number=None, printing_filter=None,
             annotate_release_dates(found, language)
             return found, (" ".join(notes) or None)
     return [], None
+ 
+ 
+# --- Progressive search (picker page fills in as pages arrive) -----------------
+
+def _strict_filter(candidates, set_name, card_number, name):
+    """Like _filter_candidates, but never skips a set/number filter. Needed when
+    filtering one page at a time, where "nothing matched" just means "not on
+    this page"."""
+    out = _filter_candidates(candidates, None, None, name)
+    if card_number:
+        want = _norm_number(card_number)
+        out = [c for c in out if _norm_number(c["number"]) == want]
+    if set_name:
+        want = set_name.strip().lower()
+        out = [c for c in out if c["set_name"]
+               and (want in c["set_name"].lower() or c["set_name"].lower() in want)]
+    return out
+
+
+SEARCH_BATCH_SIZE = 4    # cards sent to the picker page at a time
+
+
+def _printing_batches(candidates, printing_filter, session, language):
+    """
+    Check printings a few cards at a time, yielding (kept, hidden, unchecked)
+    every SEARCH_BATCH_SIZE kept cards instead of waiting for the whole page.
+    Cards are yielded in their original order. Without a printing filter there's
+    nothing to check, so everything comes out at once.
+    """
+    if not printing_filter:
+        yield list(candidates), 0, 0
+        return
+    pool = ThreadPoolExecutor(max_workers=PRINTING_CHECK_WORKERS)
+    try:
+        futures = [pool.submit(filter_candidates_by_printing, [c], printing_filter,
+                               session, language) for c in candidates]
+        deadline = time.time() + PRINTING_CHECK_TIMEOUT_SECONDS
+        kept, hidden, unchecked = [], 0, 0
+        for c, fut in zip(candidates, futures):
+            try:
+                k, h, u = fut.result(timeout=max(0, deadline - time.time()))
+            except FuturesTimeout:
+                k, h, u = [c], 0, 1  # out of time: keep the card, unchecked
+            kept += k
+            hidden += h
+            unchecked += u
+            if len(kept) >= SEARCH_BATCH_SIZE:
+                yield kept, hidden, unchecked
+                kept, hidden, unchecked = [], 0, 0
+        if kept or hidden or unchecked:
+            yield kept, hidden, unchecked
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def search_batch(name, set_name=None, card_number=None, printing_filter=None,
+                 language=DEFAULT_LANGUAGE, cursor=(0, 0, False)):
+    """
+    One page of search results, filtered and yielded in small batches.
+    Stateless, so any gunicorn worker can serve the next page.
+    cursor = (query index, page, query has matched before).
+    Yields ("cards", candidates, hidden, unchecked) as they're ready, then
+    ("end", next_cursor or None). Results keep TCGPlayer's order: market price,
+    high to low.
+    """
+    queries = list(dict.fromkeys(
+        q for q in (build_query(name, set_name), build_query(name)) if q))
+    if not queries and card_number:
+        queries = [str(card_number)]
+    qi, page, matched = cursor
+    if not 0 <= qi < len(queries):
+        yield "end", None
+        return
+    max_pages = SEARCH_MAX_PAGES if (name and not card_number) else SEARCH_MAX_PAGES_BROWSE
+    s = _shared_session()
+    try:
+        found, more = _search_page(s, queries[qi], language, page)
+    except Exception:
+        _reset_shared_session()
+        raise
+    found = _strict_filter(found, set_name, card_number, name)
+    matched = matched or bool(found)
+    any_kept = False
+    for kept, hidden, unchecked in _printing_batches(found, printing_filter, s, language):
+        any_kept = any_kept or bool(kept)
+        annotate_release_dates(kept, language)
+        yield "cards", kept, hidden, unchecked
+    if printing_filter:
+        # A query whose cards all lack the printing falls through to the next one.
+        matched = cursor[2] or any_kept
+    if more and page + 1 < max_pages:
+        yield "end", (qi, page + 1, matched)
+    elif not matched and qi + 1 < len(queries):
+        yield "end", (qi + 1, 0, False)
+    else:
+        yield "end", None
  
  
 def search_products(name, set_name=None, card_number=None):

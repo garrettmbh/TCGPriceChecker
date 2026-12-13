@@ -1,3 +1,4 @@
+<!-- version: 2026-12-11 | 119b75b7 -->
 # Pokémon Card Price Lookup
 
 Flask app: enter a card name (+ optional set, number, printing), see the
@@ -167,6 +168,24 @@ installed the check is silently off. Environment variables (all optional):
 Photos come from the Browse API as thumbnails, so the code asks eBay's image host
 for a larger size (`s-l800`), falling back to the thumbnail. Matching counts are
 logged at INFO level ("Photo check ...") too.
+
+## Versioning
+
+Every source file starts with a header like `# version: 2026-12-11 | a3f9c2e1`
+(`{# ... -#}` in templates, `<!-- ... -->` in Markdown). The hash is of the file
+without its header, so **same hash = identical file**, wherever it lives; the date
+is when the hash last changed.
+
+- `python3 stamp.py` stamps changed files; `--check` verifies; `--report` lists
+  date + hash per file (run it locally and compare with GitHub or the project files).
+- One-time setup so commits stamp themselves: `git config core.hooksPath .githooks`
+  (and `chmod +x .githooks/pre-commit` if needed).
+- `VERSION` is the app release number; bump it by hand for releases.
+- The footer and `/version` show the VERSION, the git commit and every file's
+  stamp for the running deployment. For the commit to show on Northflank, pass the
+  commit as a build argument and add `ARG GIT_COMMIT` / `ENV GIT_COMMIT=$GIT_COMMIT`
+  to the Dockerfile; otherwise it shows "unknown" there.
+- Edited on GitHub's website or anywhere the hook doesn't run? Run `python3 stamp.py` afterwards.
 
 ## A few things worth knowing
 
