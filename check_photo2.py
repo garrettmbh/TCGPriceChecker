@@ -1,3 +1,4 @@
+# version: 2026-12-11 | 5bfde8f5
 import ebay, pprint
 q = "Team Rocket's Crobat ex 127/098"
 d = ebay.get_lowest_listings(q, "jp", None, {"product_id": 629068})

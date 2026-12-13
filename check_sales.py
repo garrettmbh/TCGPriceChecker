@@ -1,3 +1,4 @@
+# version: 2026-12-11 | c8dbe0bd
 """
 check_sales.py -- run TCGPlayer's latestsales request a few ways and print how
 many sales each returns, so you can see what changes the count.

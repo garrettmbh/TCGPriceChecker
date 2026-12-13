@@ -1,3 +1,4 @@
+# version: 2026-12-13 | aea92c33
 """
 Flask app: search a Pokemon card by name/set/number/holo type, show its
 image, current lowest price+shipping per condition, and recent sales.
@@ -14,6 +15,7 @@ gunicorn runs this app there instead of the __main__ block below, and
 APP_USERNAME/APP_PASSWORD add a login page.
 """
 
+import json
 import os
 import re
 import secrets
@@ -22,12 +24,14 @@ from datetime import timedelta
 
 from datetime import datetime, timezone
 
-from flask import Flask, jsonify, render_template, request, redirect, url_for, session
+from flask import (Flask, Response, jsonify, render_template, request, redirect, url_for,
+                   session, stream_with_context)
 import ebay
 import price_tracker
 import pricing
 import saved
 import tcg_scraper
+import version
 
 app = Flask(__name__)
 
@@ -69,7 +73,8 @@ def _auth_enabled():
 def _inject_auth_state():
     # Lets every template show/hide a "Log out" link without passing this
     # through each individual render_template() call.
-    return {"logged_in": _auth_enabled() and bool(session.get("authenticated"))}
+    return {"logged_in": _auth_enabled() and bool(session.get("authenticated")),
+            "app_version": version.info()}
 
 
 @app.before_request
@@ -111,6 +116,13 @@ def login():
 def logout():
     session.clear()
     return redirect(url_for("login") if _auth_enabled() else url_for("index"))
+
+
+@app.route("/version", methods=["GET"])
+def version_info():
+    """What this deployment is running: app version, git commit, and every
+    source file's "version: DATE | HASH" header (compare with `python3 stamp.py --report`)."""
+    return jsonify(**version.info(), files=version.file_stamps())
 
 
 # Very small in-memory cache so re-loading a result page (or two people
@@ -366,6 +378,56 @@ def index():
                            language_choices=tcg_scraper.LANGUAGE_CHOICES)
 
 
+def _more_url(name, set_name, card_number, printing, language, cursor):
+    return url_for("search_more", name=name, set_name=set_name or "",
+                   card_number=card_number or "", printing=printing or "", language=language,
+                   qi=cursor[0], page=cursor[1], matched=int(cursor[2]))
+
+
+@app.route("/search/more", methods=["GET"])
+def search_more():
+    """The next page of picker results, streamed as HTML fragments inside JSON lines."""
+    name = request.args.get("name", "").strip()
+    set_name = request.args.get("set_name", "").strip() or None
+    card_number = request.args.get("card_number", "").strip() or None
+    printing = request.args.get("printing", "").strip() or None
+    language = tcg_scraper.resolve_language(request.args.get("language", ""))
+    cursor = (_int_or_none(request.args.get("qi")) or 0,
+              max(0, min(_int_or_none(request.args.get("page")) or 0,
+                         tcg_scraper.SEARCH_MAX_PAGES_BROWSE - 1)),
+              request.args.get("matched") == "1")
+    def lines():
+        """One JSON object per line, each sent as soon as it's ready."""
+        any_found = False
+        try:
+            for event in tcg_scraper.search_batch(
+                    name, set_name, card_number, printing, language, cursor):
+                if event[0] == "cards":
+                    _, found, hidden, unchecked = event
+                    note = None
+                    if found and not any_found and cursor[0]:  # fell through to name only
+                        note = (f'No results for "{tcg_scraper.build_query(name, set_name)}", so these '
+                                f'are results for "{tcg_scraper.build_query(name)}".')
+                    any_found = any_found or bool(found)
+                    msg = dict(
+                        note=note, hidden=hidden, unchecked=unchecked,
+                        html=render_template("_candidates.html", candidates=_with_market_totals(found),
+                                             printing=printing, language=language))
+                else:
+                    nxt = event[1]
+                    msg = dict(done=True, next_url=(
+                        _more_url(name, set_name, card_number, printing, language, nxt)
+                        if nxt else None))
+                yield json.dumps(msg) + "\n"
+        except Exception as e:
+            app.logger.warning("Loading more results failed: %s", e)
+            yield json.dumps({"error": "Couldn't load more results."}) + "\n"
+
+    return Response(stream_with_context(lines()), mimetype="application/x-ndjson",
+                    headers={"Cache-Control": "no-cache",
+                             "X-Accel-Buffering": "no"})  # don't let a proxy hold it back
+
+
 @app.route("/search", methods=["GET"])
 def search():
     name = request.args.get("pokemon_card_name", "").strip()
@@ -387,9 +449,23 @@ def search():
         return render_template("index.html", error="Enter a card name, set name, or card number.",
                                **form_state)
 
+    # Show the picker immediately and let the page pull results in. "full=1" is
+    # the old all-at-once search, used when that finds nothing (it loosens the
+    # set/number filters and explains empty results).
+    if request.args.get("full") != "1":
+        args = request.args.to_dict(flat=False)
+        args["full"] = "1"
+        return render_template(
+            "disambiguate.html", candidates=[], search_note=None,
+            more_url=_more_url(name, set_name, card_number, printing, language, (0, 0, False)),
+            full_url=url_for("search", **args),
+            name=name, set_name=set_name, card_number=card_number,
+            printing=printing, language=language,
+            printing_label=tcg_scraper.printing_label(printing))
+
     try:
         result = tcg_scraper.lookup_card(name, set_name, card_number,
-                                          printing_filter=printing, language=language)
+                                             printing_filter=printing, language=language)
     except tcg_scraper.TCGScraperError as e:
         return render_template("index.html", error=str(e), **form_state)
 

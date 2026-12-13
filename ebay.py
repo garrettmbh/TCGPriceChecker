@@ -1,3 +1,4 @@
+# version: 2026-12-11 | efbb0446
 """
 ebay.py
 

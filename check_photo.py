@@ -1,3 +1,4 @@
+# version: 2026-12-11 | 8579975b
 """
 check_photo.py -- score one eBay photo against a TCGPlayer card, to tune the photo check.
 
