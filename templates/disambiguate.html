@@ -1,4 +1,4 @@
-{# version: 2026-12-13 | 8902afa4 -#}
+{# version: 2026-12-14 | 0ac41c03 -#}
 <!doctype html>
 <html lang="en">
 <head>
@@ -105,7 +105,8 @@
         select.addEventListener("change", apply);
         apply();
 
-        // Fetch the remaining pages one at a time and merge them into the list.
+        // Fetch the pages one at a time. Each response is streamed, one JSON
+        // object per line, so cards are merged into the list batch by batch.
         var note = document.getElementById("print-note");
         var more = document.getElementById("more");
         var hidden = note ? +note.dataset.hidden : 0;
@@ -113,18 +114,19 @@
         var seen = {};
         items.forEach(function (el) { seen[el.dataset.id] = true; });
 
-        function paintNote() {
+        function paintNote(pageHidden, pageUnchecked) {
           if (!note) return;
+          var h = hidden + (pageHidden || 0), u = unchecked + (pageUnchecked || 0);
           var parts = [];
-          if (hidden) parts.push("Showing only cards with a " + note.dataset.label + " printing (" + hidden + " hidden).");
-          if (unchecked) parts.push("Couldn't check the printings of " + unchecked + ", so they're included.");
+          if (h) parts.push("Showing only cards with a " + note.dataset.label + " printing (" + h + " hidden).");
+          if (u) parts.push("Couldn't check the printings of " + u + ", so they're included.");
           note.textContent = parts.join(" ");
           note.hidden = !parts.length;
         }
 
-        function addCards(j) {
+        function addCards(html) {
           var box = document.createElement("div");
-          box.innerHTML = j.html;
+          box.innerHTML = html;
           var added = false;
           Array.prototype.slice.call(box.children).forEach(function (el) {
             if (seen[el.dataset.id]) return;
@@ -134,55 +136,58 @@
             added = true;
           });
           if (added) apply();
-          hidden += j.hidden;
-          unchecked += j.unchecked;
-          paintNote();
-          if (j.note) {
-            var searchNote = document.getElementById("search-note");
-            searchNote.textContent = j.note;
-            searchNote.hidden = false;
-          }
         }
 
-        function finish(j) {
-          if (j.next_url) loadMore(j.next_url);
-          // Nothing found: run the full search. One card: go straight to it.
-          else if (!items.length) location.replace(more.dataset.full);
-          else if (items.length === 1) location.replace(items[0].href);
-          else more.hidden = true;
-        }
-
-        // Reads the response line by line, so each batch of cards is shown
-        // as soon as the server sends it.
-        function readLines(response) {
-          var reader = response.body.getReader(), decoder = new TextDecoder();
-          var buffer = "", end = null;
-          function handle(line) {
-            if (!line) return;
-            var j = JSON.parse(line);
-            if (j.error) throw new Error(j.error);
-            if (j.done) end = j; else addCards(j);
-          }
-          function step() {
+        // Calls onLine for every line as soon as it arrives.
+        function readLines(response, onLine) {
+          var reader = response.body.getReader(), decoder = new TextDecoder(), buffer = "";
+          function pump() {
             return reader.read().then(function (chunk) {
-              buffer += decoder.decode(chunk.value, { stream: !chunk.done });
+              buffer += decoder.decode(chunk.value || new Uint8Array(0), { stream: !chunk.done });
               var lines = buffer.split("\n");
               buffer = lines.pop();
-              lines.forEach(handle);
-              if (!chunk.done) return step();
-              if (!end) throw new Error("Response cut off");
-              finish(end);
+              lines.forEach(function (l) { if (l) onLine(JSON.parse(l)); });
+              if (!chunk.done) return pump();
             });
           }
-          return step();
+          return pump();
         }
 
         function loadMore(url) {
+          // This page's counts are only added to the totals once it finishes,
+          // so retrying a page that failed partway doesn't count them twice.
+          var pageHidden = 0, pageUnchecked = 0, end = null;
+
+          function onLine(j) {
+            if (j.type === "error") throw new Error("search failed");
+            if (j.type === "end") { end = j; return; }
+            addCards(j.html);
+            pageHidden += j.hidden;
+            pageUnchecked += j.unchecked;
+            paintNote(pageHidden, pageUnchecked);
+            if (j.note) {
+              var searchNote = document.getElementById("search-note");
+              searchNote.textContent = j.note;
+              searchNote.hidden = false;
+            }
+          }
+
+          function finish() {
+            if (!end) throw new Error("response cut off");
+            hidden += pageHidden;
+            unchecked += pageUnchecked;
+            if (end.next_url) loadMore(end.next_url);
+            // Nothing found: run the full search. One card: go straight to it.
+            else if (!items.length) location.replace(more.dataset.full);
+            else if (items.length === 1) location.replace(items[0].href);
+            else more.hidden = true;
+          }
+
           fetch(url, { credentials: "same-origin" })
             .then(function (r) {
-              if (r.redirected) { location.reload(); return null; }  // session expired
+              if (r.redirected) { location.reload(); return; }  // session expired
               if (!r.ok) throw new Error("HTTP " + r.status);
-              return readLines(r);
+              return readLines(r, onLine).then(finish);
             })
             .catch(function () {
               more.querySelector(".spinner").hidden = true;

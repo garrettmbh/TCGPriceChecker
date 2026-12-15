@@ -1,4 +1,4 @@
-# version: 2026-12-11 | 3c0c1386
+# version: 2026-12-13 | f61c22e6
 """
 version.py
 
@@ -28,7 +28,7 @@ def _read_version():
 
 
 def _git_commit():
-    env = (os.environ.get("GIT_COMMIT") or "").strip()
+    env = (os.environ.get("GIT_COMMIT") or os.environ.get("NF_DEPLOYMENT_SHA") or "").strip()
     if env:
         return env[:7]
     try:

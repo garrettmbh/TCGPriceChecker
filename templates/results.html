@@ -1,4 +1,4 @@
-{# version: 2026-12-11 | 10c4cbac -#}
+{# version: 2026-12-15 | db763e97 -#}
 <!doctype html>
 <html lang="en">
 <head>
@@ -153,6 +153,99 @@
 
       // Same idea for the TCGPlayer panel. The card header, tabs and save
       // button are already on screen; listings and sales fill in here.
+      // Price History chart (saved cards). Drawn here because scripts in the fetched panel HTML don't run.
+      var HIST_CONDS = [["NM", "Near Mint", "#1377BB"], ["LP", "Lightly Played", "#0EAD72"],
+                        ["MP", "Moderately Played", "#99921B"], ["HP", "Heavily Played", "#CB5A35"],
+                        ["DM", "Damaged", "#C20009"]];
+      function initHistory(scope) {
+        scope.querySelectorAll(".price-history[data-history]").forEach(function (box) {
+          var data;
+          try { data = JSON.parse(box.dataset.history).series; } catch (e) { return; }
+          var chart = box.querySelector(".ph-chart"), legend = box.querySelector(".ph-legend");
+          var all = [], maxV = 0;
+          HIST_CONDS.forEach(function (c) {
+            (data[c[0]] || []).forEach(function (p) {
+              all.push(p[0]);
+              if (p[1] !== null && p[1] > maxV) maxV = p[1];
+            });
+          });
+          if (!all.length || !maxV) {
+            chart.className = "none";
+            chart.textContent = "No price history yet. The first check runs shortly after a card is saved.";
+            return;
+          }
+          var xmin = Math.min.apply(null, all), xmax = Math.max(Date.now(), xmin + 1);
+          var top = maxV * 1.08, enabled = {}, lastW = 0;
+          HIST_CONDS.forEach(function (c) { enabled[c[0]] = true; });
+
+          function niceStep(raw) {
+            var p = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / p;
+            return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+          }
+          function fmtDate(t, span) {
+            var d = new Date(t);
+            return span < 3 * 864e5
+              ? d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+              : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+          }
+          function draw() {
+            var W = chart.clientWidth;
+            if (!W) return;                       // tab hidden; the observer redraws when it shows
+            lastW = W;
+            var H = Math.round(Math.max(200, Math.min(300, W * 0.55)));
+            var m = { l: 48, r: 12, t: 10, b: 24 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+            var X = function (t) { return m.l + (t - xmin) / (xmax - xmin) * iw; };
+            var Y = function (v) { return m.t + ih - v / top * ih; };
+            var s = '<svg width="' + W + '" height="' + H + '" role="img" aria-label="Price history">';
+            var step = niceStep(top / 4), dec = step < 1 ? 2 : (step % 1 ? 1 : 0);
+            for (var v = 0; v <= top; v += step) {
+              s += '<line class="ph-grid" x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + Y(v) + '" y2="' + Y(v) + '"/>' +
+                   '<text class="ph-text" x="' + (m.l - 6) + '" y="' + (Y(v) + 4) + '" text-anchor="end">$' + v.toFixed(dec) + '</text>';
+            }
+            var n = W < 420 ? 3 : 5, span = xmax - xmin;
+            for (var i = 0; i < n; i++) {
+              var t = xmin + span * i / (n - 1);
+              s += '<text class="ph-text" x="' + X(t) + '" y="' + (H - 6) + '" text-anchor="' +
+                   (i === 0 ? "start" : i === n - 1 ? "end" : "middle") + '">' + fmtDate(t, span) + '</text>';
+            }
+            HIST_CONDS.forEach(function (c) {
+              if (!enabled[c[0]]) return;
+              var run = [];
+              function flush() {
+                if (run.length > 1) {
+                  s += '<polyline class="ph-line" stroke="' + c[2] + '" points="' +
+                       run.map(function (p) { return X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1); }).join(" ") + '"/>';
+                } else if (run.length === 1) {
+                  s += '<circle cx="' + X(run[0][0]).toFixed(1) + '" cy="' + Y(run[0][1]).toFixed(1) + '" r="2.5" fill="' + c[2] + '"/>';
+                }
+                run = [];
+              }
+              (data[c[0]] || []).forEach(function (p) { if (p[1] === null) flush(); else run.push(p); });
+              flush();
+            });
+            chart.innerHTML = s + "</svg>";
+          }
+          function paint(btn, c) {
+            var on = enabled[c[0]];
+            btn.style.borderColor = c[2];
+            btn.style.background = on ? c[2] : "transparent";
+            btn.style.color = on ? "#fff" : c[2];
+            btn.setAttribute("aria-pressed", on);
+          }
+          HIST_CONDS.forEach(function (c) {
+            var btn = document.createElement("button");
+            btn.type = "button"; btn.className = "ph-btn"; btn.textContent = c[0]; btn.title = c[1];
+            paint(btn, c);
+            btn.addEventListener("click", function () { enabled[c[0]] = !enabled[c[0]]; paint(btn, c); draw(); });
+            legend.appendChild(btn);
+          });
+          draw();
+          if (window.ResizeObserver) {
+            new ResizeObserver(function () { if (chart.clientWidth !== lastW) draw(); }).observe(chart);
+          }
+        });
+      }
+
       var tcgBox = document.getElementById("tcg-content");
       var tcgPlaceholder = tcgBox.innerHTML;
       function loadTcg() {
@@ -162,7 +255,11 @@
             if (!r.ok) throw new Error("HTTP " + r.status);
             return r.text();
           })
-          .then(function (html) { if (html !== null) tcgBox.innerHTML = html; })
+          .then(function (html) {
+            if (html === null) return;
+            tcgBox.innerHTML = html;
+            initHistory(tcgBox);
+          })
           .catch(function () {
             tcgBox.querySelectorAll(".loading").forEach(function (el) { el.textContent = "Unavailable"; });
             tcgBox.insertAdjacentHTML("afterbegin",
