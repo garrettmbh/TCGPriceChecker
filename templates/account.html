@@ -1,4 +1,4 @@
-{# version: 2026-12-11 | e88e59e8 -#}
+{# version: 2026-12-14 | ab97ccaa -#}
 <!doctype html>
 <html lang="en">
 <head>
@@ -7,16 +7,46 @@
   <title>Account — Card Price Lookup</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <style>
-    .saved-date { font-size: .85em; opacity: .7; margin-top: 2px; }
     .empty-saved { margin-top: 24px; opacity: .8; }
     .cond-near-mint { color: #1377BB; }
     .cond-lightly-played { color: #0EAD72; }
     .cond-moderately-played { color: #99921B; }
     .cond-heavily-played { color: #CB5A35; }
     .cond-damaged { color: #C20009; }
-    .cond-prices { flex: none; font-size: .85em; line-height: 1.5; white-space: nowrap; }
-    .cond-row { display: flex; justify-content: space-between; gap: 12px; }
-    .cond-asof { font-size: .75em; opacity: .6; margin-top: 2px; text-align: right; }
+    /* Each saved card is a grid: description / header row, five condition rows, dates row.
+       The image spans exactly the five condition rows. */
+    .candidate.saved-card { --row: 21px; --gap: 10px;
+      display: grid; grid-template-columns: max-content minmax(0, 1fr);
+      grid-template-rows: repeat(6, var(--row)) auto; gap: 0 12px; align-items: center; }
+    .card-meta, .saved-date { grid-column: 1; justify-self: center; font-size: .7rem; color: var(--muted); white-space: nowrap; }
+    .card-meta { grid-row: 1; }
+    .candidate.saved-card .card-img { grid-column: 1; grid-row: 2 / 7; display: block;
+      height: calc(5 * var(--row)); width: calc(5 * var(--row) * 63 / 88); object-fit: cover; }
+    .saved-date { grid-row: 7; }
+    /* Table is only as wide as its contents, so every column (conditions included) has the same gap. */
+    .price-table { grid-column: 2; grid-row: 1 / 7; justify-self: end; align-self: start; width: auto;
+      background: none; border: 0; border-radius: 0; font-size: .78rem; line-height: 1.2;
+      font-variant-numeric: tabular-nums; }
+    .price-table th, .price-table td { height: var(--row); padding: 0 0 0 var(--gap); border: 0;
+      text-align: right; vertical-align: middle; white-space: nowrap; }
+    .price-table tr > :first-child { padding-left: 0; text-align: left; }
+    .price-table th { font-size: .72rem; text-transform: none; }
+    .price-table tbody th { font-size: .78rem; }
+    .price-table .all-time-low { color: var(--accent-2); font-weight: 600; }
+    .cond-asof { grid-column: 2; grid-row: 7; justify-self: end; font-size: .7rem; color: var(--muted); }
+    .saved-date, .cond-asof { margin-top: 4px; line-height: 1.3; align-self: baseline; }
+    @media (max-width: 420px) {
+      .candidate.saved-card { --row: 20px; --gap: 7px; column-gap: 10px; }
+      .price-table, .price-table tbody th { font-size: .73rem; }
+    }
+    /* Desktop: two columns, then three once there is room, filled left to right in sort order. */
+    @media (min-width: 1000px) {
+      .wrap { max-width: 1100px; }
+      .candidate-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1050px) {
+      .candidate-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
   </style>
 </head>
 <body>
@@ -45,29 +75,36 @@
 
     <div class="candidate-list">
       {% for c in candidates %}
-        <a class="candidate"
+        <a class="candidate saved-card"
            data-price="{{ c.near_mint_total if c.near_mint_total else '' }}"
            data-release="{{ c.set_release_ord if c.set_release_ord is not none else '' }}"
            data-set="{{ c.set_id if c.set_id is not none else '' }}"
            data-number="{{ c.number }}"
            data-saved="{{ c.saved_ts }}"
            href="{{ url_for('card_detail', product_id=c.product_id, name=c.name, set_name=c.set_name, card_number=c.number, printing=c.printing, language=c.language, rarity=c.rarity, market_price=c.market_price, set_id=c.set_id) }}">
-          <img src="{{ c.image_url }}" alt="{{ c.name }}" onerror="this.style.visibility='hidden'">
-          <div class="info">
-            <div class="name">{{ c.name }}{% if c.number %} — #{{ c.number }}{% endif %}</div>
-            <div class="set">{{ c.set_name }}{% if c.set_release %} ({{ c.set_release }}){% endif %}{% if c.rarity %} · {{ c.rarity }}{% endif %}{% if c.printing %} · {{ c.printing|replace('|', ' / ') }}{% endif %}</div>
-            <div class="saved-date">Saved <time class="saved-time" datetime="{{ c.saved_at }}">{{ c.saved_date }}</time></div>
-          </div>
-          <div class="cond-prices">
-            {% for p in c.price_rows %}
-              <div class="cond-row">
-                <span class="{{ p.css }}">{{ p.name }}</span>
-                <span>{% if p.total %}${{ "{:,.2f}".format(p.total) }}{% else %}&mdash;{% endif %}</span>
-              </div>
-            {% endfor %}
-            <div class="cond-asof">
-              {% if c.prices_checked_at %}as of <time class="asof-time" datetime="{{ c.prices_checked_at }}">{{ c.prices_checked_at[:10] }}</time>{% else %}not checked yet{% endif %}
-            </div>
+          {% set printing = c.printing|lower %}
+          {% set printing_short = 'Reverse' if 'reverse' in printing else '1st' if '1st' in printing else 'Holo' if 'holofoil' in printing else 'Normal' if printing else '' %}
+          <div class="card-meta">{{ 'JP' if c.language == 'jp' else 'EN' }}{% if printing_short %} &bull; {{ printing_short }}{% endif %}</div>
+          <img class="card-img" src="{{ c.image_url }}" alt="{{ c.name }}{% if c.number %} #{{ c.number }}{% endif %}{% if c.printing %}, {{ c.printing|replace('|', ' / ') }}{% endif %}" onerror="this.style.visibility='hidden'">
+          <div class="saved-date" title="Date saved"><time class="saved-time" datetime="{{ c.saved_at }}">{{ c.saved_date }}</time></div>
+          <table class="price-table">
+            <thead>
+              <tr><td></td><th scope="col">Current</th><th scope="col">30D</th><th scope="col">All</th></tr>
+            </thead>
+            <tbody>
+              {% macro money(v) %}{% if v %}${{ "{:,.2f}".format(v) }}{% else %}&mdash;{% endif %}{% endmacro %}
+              {% for p in c.price_rows %}
+                <tr>
+                  <th scope="row" class="{{ p.css }}" title="{{ p.name }}">{{ p.abbr }}</th>
+                  <td{% if p.is_all_time_low %} class="all-time-low" title="Lowest price seen while tracking"{% endif %}>{{ money(p.total) }}</td>
+                  <td>{{ money(p.low_30d) }}</td>
+                  <td>{{ money(p.low_all) }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+          <div class="cond-asof">
+            {% if c.prices_checked_at %}as of <time class="asof-time" datetime="{{ c.prices_checked_at }}">{{ c.prices_checked_at[:10] }}</time>{% else %}not checked yet{% endif %}
           </div>
         </a>
       {% endfor %}

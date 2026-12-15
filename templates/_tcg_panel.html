@@ -1,8 +1,17 @@
-{# version: 2026-12-11 | 462a5f41 -#}
+{# version: 2026-12-15 | c4811c94 -#}
 {# TCGPlayer tab content. Rendered twice: once with loading=True as the
    placeholder inside results.html, and again (loading=False) by
    /card/<id>/tcg, whose output the page swaps in when the background lookup
    finishes. Mirrors _ebay_panel.html. #}
+{# (+/-$) against the weighted average: red = above it, green = at or below it. #}
+{% macro diff_tag(diff) -%}
+  {%- if diff is defined and diff is not none -%}
+    {%- if diff > 0 %}<span class="diff-pos">(+${{ "%.2f"|format(diff) }})</span>
+    {%- elif diff < 0 %}<span class="diff-neg">(-${{ "%.2f"|format(-diff) }})</span>
+    {%- else %}<span class="diff-neg">(+$0.00)</span>
+    {%- endif -%}
+  {%- endif -%}
+{%- endmacro %}
 {% if tcg_error %}
   <div class="error">{{ tcg_error }} <a href="#" data-retry>Retry</a></div>
 {% else %}
@@ -46,46 +55,49 @@
 {% endif %}
 
 <h3 class="section-title">Lowest current listing (price + shipping)
-  <span class="info-icon" tabindex="0" title="USD = listing price + shipping. CAD = USD x the current exchange rate{% if fx_rate is defined %} ({{ '%.4f'|format(fx_rate) }}){% endif %}. Total = CAD x 1.0875 (NY sales tax). The (+/-$) beside Total compares the lowest current listing's Total to the weighted average of recent sales for that condition: red (+) means the listing costs more than recent sales, green (-) means it costs less.">?</span>
+  <span class="info-icon" tabindex="0" title="Total = (listing price + shipping in USD) x the current exchange rate{% if fx_rate is defined %} ({{ '%.4f'|format(fx_rate) }}){% endif %} x 1.0875 (NY sales tax). The (+/-$) beside Total compares it to the weighted average of recent sales for that condition: red (+) means the listing costs more than recent sales, green (-) means it costs less. Weighted and simple averages are of recent sales totals, in the same CAD with tax.">?</span>
 </h3>
-<table>
+<table class="tcg-table">
+  <colgroup><col class="c1"><col class="c2"><col class="c3"><col class="c4"></colgroup>
   <thead>
-    <tr><th>Condition</th><th>Total</th><th>CAD</th><th>USD</th></tr>
+    <tr><th>Condition</th><th>Total</th><th>Weighted avg</th><th>Simple avg</th></tr>
   </thead>
   <tbody>
     {% for condition in condition_order %}
       {% set l = listings.get(condition) if listings else None %}
+      {% set stats = sales_stats.get(condition) if sales_stats else None %}
       {% set cc = 'cond-' ~ (condition.split(' /')[0]|lower|replace(' ', '-')) %}
       <tr>
         <td class="{{ cc }}">{{ condition }}{% if l and l.url is defined and l.url %} <a class="ext-link" href="{{ l.url }}" target="_blank" rel="noopener" title="{{ l.title }}">&#8599;</a>{% endif %}</td>
         {% if loading %}
           <td class="none loading" colspan="3">Loading&hellip;</td>
-        {% elif l %}
-          <td class="total-value">
-            ${{ "%.2f"|format(l.total) }}
-            {# lowest current listing minus the weighted avg of recent sales: + (red) = pricier than recent sales #}
-            {% if l.diff is defined and l.diff is not none %}
-              {% if l.diff > 0 %}
-                <span class="diff-pos">(+${{ "%.2f"|format(l.diff) }})</span>
-              {% elif l.diff < 0 %}
-                <span class="diff-neg">(-${{ "%.2f"|format(-l.diff) }})</span>
-              {% else %}
-                <span class="diff-neg">(+$0.00)</span>
-              {% endif %}
-            {% endif %}
-          </td>
-          <td>${{ "%.2f"|format(l.cad) }}</td>
-          <td>${{ "%.2f"|format(l.usd) }}{% if l.shipping_known is defined and not l.shipping_known %}*{% endif %}</td>
         {% else %}
-          <td class="none" colspan="3">No live listings</td>
+          {% if l %}
+            <td class="total-value">${{ "%.2f"|format(l.total) }} {{ diff_tag(l.diff) }}</td>
+          {% else %}
+            <td class="none">No live listings</td>
+          {% endif %}
+          {# averages come from recent sales, so they show even with no live listing #}
+          <td>{% if stats %}${{ "%.2f"|format(stats.weighted_avg) }}{% else %}&mdash;{% endif %}</td>
+          <td>{% if stats %}${{ "%.2f"|format(stats.simple_avg) }}{% else %}&mdash;{% endif %}</td>
         {% endif %}
       </tr>
     {% endfor %}
   </tbody>
 </table>
 
+{% if not loading and price_history is defined and price_history is not none %}
+<h3 class="section-title">Price History
+  <span class="info-icon" tabindex="0" title="Lowest Total (CAD + NY tax, same as above) found at each price check. Gaps mean no live listing at that check. Tap a condition below to hide or show its line.">?</span>
+</h3>
+<div class="price-history" data-history='{{ price_history|tojson }}'>
+  <div class="ph-chart"></div>
+  <div class="ph-legend"></div>
+</div>
+{% endif %}
+
 <h3 class="section-title">Recent sales
-  <span class="info-icon" tabindex="0" title="Weighted avg favors recent sales: a sale's weight shrinks with every day since it sold, down to 15% of a same-day sale's weight at 90 days old. Simple avg counts every sale equally. Date color: green = within 1 month, yellow = 1-2 months, red = 2+ months.">?</span>
+  <span class="info-icon" tabindex="0" title="Weighted avg favors recent sales: a sale's weight shrinks with every day since it sold, down to 15% of a same-day sale's weight at 90 days old. Simple avg counts every sale equally. The (+/-$) beside each Total is that sale minus the weighted average. Date color: green = within 1 month, yellow = 1-2 months, red = 2+ months.">?</span>
 </h3>
 {% if loading %}
   <p class="none loading">Loading&hellip;</p>
@@ -105,7 +117,8 @@
             &middot; Simple avg: ${{ "%.2f"|format(stats.simple_avg) }}
           </div>
         {% endif %}
-        <table>
+        <table class="tcg-table">
+          <colgroup><col class="c1"><col class="c2"><col class="c3"><col class="c4"></colgroup>
           <thead>
             <tr><th>Date</th><th>Total</th><th>CAD</th><th>USD</th></tr>
           </thead>
@@ -123,7 +136,7 @@
               {% endif %}
               <tr>
                 <td class="{{ recency_class }}">{{ sale.date[:10] if sale.date else '—' }}</td>
-                <td class="total-value">${{ "%.2f"|format(sale.total) }}</td>
+                <td class="total-value">${{ "%.2f"|format(sale.total) }} {{ diff_tag(sale.diff) }}</td>
                 <td>${{ "%.2f"|format(sale.cad) }}</td>
                 <td>${{ "%.2f"|format(sale.usd) }}</td>
               </tr>

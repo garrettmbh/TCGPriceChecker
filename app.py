@@ -1,4 +1,4 @@
-# version: 2026-12-13 | aea92c33
+# version: 2026-12-15 | bd9b2184
 """
 Flask app: search a Pokemon card by name/set/number/holo type, show its
 image, current lowest price+shipping per condition, and recent sales.
@@ -283,11 +283,25 @@ def saved_toggle():
     return jsonify(saved=True)
 
 
+_CONDITION_ABBREVIATIONS = {
+    "Near Mint": "NM",
+    "Lightly Played": "LP",
+    "Moderately Played": "MP",
+    "Heavily Played": "HP",
+    "Damaged": "DM",
+}
+
+
 @app.route("/account", methods=["GET"])
 def account():
     rows = saved.list_cards(_current_user())
     latest = saved.latest_prices()          # newest stored lowest listings per saved card
+    lows = saved.low_prices()               # 30-day and all-time lows from the same history
     rate = pricing.get_usd_to_cad_rate()
+
+    def total(usd):
+        return pricing.usd_to_totals(usd, rate)["total"] if usd else None
+
     candidates = []
     for r in rows:
         try:
@@ -295,14 +309,21 @@ def account():
         except ValueError:
             saved_dt = datetime.now(timezone.utc)
         # Lowest stored listing per condition, shown as Total (CAD x NY tax), like the results page.
-        snap = latest.get((r["product_id"], r["printing"], r["language"]))
+        key = (r["product_id"], r["printing"], r["language"])
+        snap = latest.get(key)
         price_rows = []
         for cond in tcg_scraper.CONDITION_ORDER:
             usd = snap["conditions"].get(cond) if snap else None
+            low = lows.get(key, {}).get(cond, {})
             price_rows.append({
                 "name": cond,
+                "abbr": _CONDITION_ABBREVIATIONS[cond],
                 "css": "cond-" + cond.lower().replace(" ", "-"),
-                "total": pricing.usd_to_totals(usd, rate)["total"] if usd else None,
+                "total": total(usd),
+                "low_30d": total(low.get("recent")),
+                "low_all": total(low.get("all")),
+                # Compared in USD, so exchange-rate moves can't change the answer.
+                "is_all_time_low": bool(usd) and usd <= low.get("all", usd),
             })
         candidates.append({
             "product_id": r["product_id"],
@@ -386,7 +407,13 @@ def _more_url(name, set_name, card_number, printing, language, cursor):
 
 @app.route("/search/more", methods=["GET"])
 def search_more():
-    """The next page of picker results, streamed as HTML fragments inside JSON lines."""
+    """
+    The next page of picker results, streamed as one JSON object per line so
+    cards show up in small batches while their printings are still being checked:
+      {"type": "cards", "html": ..., "hidden": n, "unchecked": n, "note": ...}
+      {"type": "end", "next_url": url or null}
+      {"type": "error"}  (failed partway through)
+    """
     name = request.args.get("name", "").strip()
     set_name = request.args.get("set_name", "").strip() or None
     card_number = request.args.get("card_number", "").strip() or None
@@ -396,36 +423,45 @@ def search_more():
               max(0, min(_int_or_none(request.args.get("page")) or 0,
                          tcg_scraper.SEARCH_MAX_PAGES_BROWSE - 1)),
               request.args.get("matched") == "1")
-    def lines():
-        """One JSON object per line, each sent as soon as it's ready."""
-        any_found = False
-        try:
-            for event in tcg_scraper.search_batch(
-                    name, set_name, card_number, printing, language, cursor):
-                if event[0] == "cards":
-                    _, found, hidden, unchecked = event
-                    note = None
-                    if found and not any_found and cursor[0]:  # fell through to name only
-                        note = (f'No results for "{tcg_scraper.build_query(name, set_name)}", so these '
-                                f'are results for "{tcg_scraper.build_query(name)}".')
-                    any_found = any_found or bool(found)
-                    msg = dict(
-                        note=note, hidden=hidden, unchecked=unchecked,
-                        html=render_template("_candidates.html", candidates=_with_market_totals(found),
-                                             printing=printing, language=language))
-                else:
-                    nxt = event[1]
-                    msg = dict(done=True, next_url=(
-                        _more_url(name, set_name, card_number, printing, language, nxt)
-                        if nxt else None))
-                yield json.dumps(msg) + "\n"
-        except Exception as e:
-            app.logger.warning("Loading more results failed: %s", e)
-            yield json.dumps({"error": "Couldn't load more results."}) + "\n"
 
-    return Response(stream_with_context(lines()), mimetype="application/x-ndjson",
-                    headers={"Cache-Control": "no-cache",
-                             "X-Accel-Buffering": "no"})  # don't let a proxy hold it back
+    def line(event):
+        if event[0] == "end":
+            nxt = event[1]
+            data = {"type": "end",
+                    "next_url": (_more_url(name, set_name, card_number, printing, language, nxt)
+                                 if nxt else None)}
+        else:
+            _, found, hidden, unchecked = event
+            note = None
+            if found and cursor[0]:  # fell through from "name + set" to name only
+                note = (f'No results for "{tcg_scraper.build_query(name, set_name)}", so these '
+                        f'are results for "{tcg_scraper.build_query(name)}".')
+            data = {"type": "cards", "note": note, "hidden": hidden, "unchecked": unchecked,
+                    "html": render_template("_candidates.html",
+                                            candidates=_with_market_totals(found),
+                                            printing=printing, language=language)}
+        return json.dumps(data) + "\n"
+
+    # Get the first batch before responding, so a failed search is still a 502.
+    try:
+        events = tcg_scraper.search_batch(
+            name, set_name, card_number, printing, language, cursor)
+        first = next(events)
+    except Exception:
+        app.logger.exception("Loading more results failed")
+        return jsonify(error="Couldn't load more results."), 502
+
+    def stream():
+        try:
+            yield line(first)
+            for event in events:
+                yield line(event)
+        except Exception:
+            app.logger.exception("Loading more results failed partway")
+            yield json.dumps({"type": "error"}) + "\n"
+
+    return Response(stream_with_context(stream()), mimetype="application/x-ndjson",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.route("/search", methods=["GET"])
@@ -530,6 +566,27 @@ def card_detail(product_id):
     )
 
 
+def _price_history(product_id, printing, language, rate):
+    """Chart data for a saved card, or None if it isn't saved. Values are the same
+    Total (CAD x NY tax) the rest of the tab shows; None = no listing at that check."""
+    if not saved.is_saved(_current_user(), product_id, printing or ""):
+        return None
+    series = {abbr: [] for abbr in _CONDITION_ABBREVIATIONS.values()}
+    for checked_at, cond, usd in saved.price_series(product_id, printing or "", language):
+        abbr = _CONDITION_ABBREVIATIONS.get(cond)
+        try:
+            dt = datetime.fromisoformat(checked_at)
+        except ValueError:
+            continue
+        if abbr is None:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        total = pricing.usd_to_totals(usd, rate)["total"] if usd else None
+        series[abbr].append([int(dt.timestamp() * 1000), total])
+    return {"series": series}
+
+
 @app.route("/card/<int:product_id>/tcg", methods=["GET"])
 def card_tcg_panel(product_id):
     """HTML fragment for the TCGPlayer tab (printing bar, lowest listings,
@@ -557,6 +614,7 @@ def card_tcg_panel(product_id):
     available_printings = sorted(set(result["available_printings"]) | set(known_printings))
     return render_template("_tcg_panel.html", tcg_error=None, listings=listings, sales=sales,
                            sales_stats=sales_stats, available_printings=available_printings,
+                           price_history=_price_history(product_id, printing, language, rate),
                            **common)
 
 

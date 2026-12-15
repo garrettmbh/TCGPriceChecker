@@ -1,4 +1,4 @@
-/* version: 2026-12-12 | 80964c1b */
+/* version: 2026-12-15 | add46f86 */
 :root {
   --bg: #0f1115;
   --card: #171a21;
@@ -387,3 +387,27 @@ label.option-btn input:checked + span {
   font-weight: 600;
 }
 label.option-btn input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* TCGPlayer tab: every table has four columns at the same fixed widths. */
+.tcg-table { table-layout: fixed; }
+.tcg-table col.c1 { width: 28%; }
+.tcg-table col.c2 { width: 28%; }
+.tcg-table col.c3, .tcg-table col.c4 { width: 22%; }
+.tcg-table td, .tcg-table th { vertical-align: middle; overflow-wrap: break-word; }
+.tcg-table .diff-pos, .tcg-table .diff-neg { white-space: nowrap; }
+@media (max-width: 480px) {
+  .tcg-table { font-size: 0.82rem; }
+  .tcg-table td, .tcg-table th { padding: 8px 5px; }
+  .tcg-table th { font-size: 0.64rem; }
+}
+
+/* Price History chart (saved cards, TCGPlayer tab) */
+.price-history { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 8px 12px; }
+.ph-chart { width: 100%; }
+.ph-chart svg { display: block; }
+.ph-grid { stroke: var(--border); stroke-width: 1; }
+.ph-text { fill: var(--muted); font-size: 11px; }
+.ph-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.ph-legend { display: flex; justify-content: center; gap: 8px; margin-top: 8px; }
+.ph-btn { margin: 0; padding: 5px 12px; min-width: 44px; border: 1px solid; border-radius: 6px;
+  font-size: .8rem; font-weight: 600; background: transparent; cursor: pointer; }

@@ -1,4 +1,4 @@
-# version: 2026-12-11 | f8311165
+# version: 2026-12-14 | 750af37f
 """
 pricing.py
 
@@ -213,8 +213,7 @@ def enrich_sales(sales, rate=None):
 
             for sale in sale_list:
                 # Sale total minus weighted average: positive = this sale was
-                # above the average. (Same direction as add_listing_diffs; not
-                # currently displayed.)
+                # above the average. (Same direction as add_listing_diffs.)
                 sale["diff"] = round(
                     sale["total"] - w_avg,
                     2,

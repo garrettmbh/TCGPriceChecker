@@ -1,4 +1,4 @@
-# version: 2026-12-11 | 9c4a25f1
+# version: 2026-12-15 | 106b633f
 """
 saved.py
 
@@ -220,6 +220,36 @@ def latest_prices():
             entry = out.setdefault(key, {"checked_at": r["checked_at"], "conditions": {}})
             entry["conditions"][r["cond"]] = r["lowest_total"]
     return out
+
+
+def low_prices(recent_days=30):
+    """Lowest stored total (USD) per saved card and condition:
+    {(product_id, printing, language): {cond: {"recent": x, "all": y}}}
+    "recent" covers the last recent_days days; "all" is everything still in
+    price_history (see prune_history). None = never had a listing in that window."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=recent_days)).isoformat(timespec="seconds")
+    sql = f"""SELECT product_id, printing, language, cond,
+                     MIN(lowest_total) AS low_all,
+                     MIN(CASE WHEN checked_at >= {_PH} THEN lowest_total END) AS low_recent
+              FROM price_history GROUP BY product_id, printing, language, cond"""
+    out = {}
+    with closing(_connect()) as conn:
+        for r in _execute(conn, sql, (cutoff,)).fetchall():
+            key = (r["product_id"], r["printing"], r["language"])
+            out.setdefault(key, {})[r["cond"]] = {"recent": r["low_recent"], "all": r["low_all"]}
+    return out
+
+
+def price_series(product_id, printing, language):
+    """Every stored check for one card/printing/language, oldest first:
+    [(checked_at, cond, lowest_total_usd_or_None), ...]"""
+    sql = (f"SELECT checked_at, cond, lowest_total FROM price_history "
+           f"WHERE product_id = {_PH} AND printing = {_PH} AND language = {_PH} "
+           f"ORDER BY checked_at")
+    with closing(_connect()) as conn:
+        rows = _execute(conn, sql, (int(product_id), _norm_printing(printing),
+                                    language or "en")).fetchall()
+    return [(r["checked_at"], r["cond"], r["lowest_total"]) for r in rows]
 
 
 def claim_run(min_interval_seconds):
