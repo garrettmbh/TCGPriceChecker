@@ -1,4 +1,4 @@
-# version: 2026-12-11 | efbb0446
+# version: 2026-12-16 | 7f55cdf9
 """
 ebay.py
 
@@ -41,6 +41,7 @@ import os
 import re
 import statistics
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
@@ -57,6 +58,7 @@ import pricing
 import tcg_scraper
 
 log = logging.getLogger(__name__)
+_sift_lock = threading.Lock()
 
 TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
@@ -567,6 +569,11 @@ def _image_check_available():
     return IMAGE_CHECK_ENABLED and cv2 is not None
 
 
+def _sift(img):
+    with _sift_lock:
+        return cv2.SIFT_create(nfeatures=1500).detectAndCompute(img, None)
+
+
 def image_check_status():
     """'on', or a short reason the photo check can't run (shown in the eBay panel)."""
     if not IMAGE_CHECK_ENABLED:
@@ -614,7 +621,7 @@ def _reference_features(product_id):
         scale = 500 / max(art.shape)
         if scale < 1:
             art = cv2.resize(art, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        kp, des = cv2.SIFT_create(nfeatures=1500).detectAndCompute(art, None)
+        kp, des = _sift(art)
         pts = np.float32([k.pt for k in kp]).reshape(-1, 1, 2) if kp else None
         hit = (pts, des, art.shape)
         if len(_ref_cache) > 500:
@@ -635,7 +642,7 @@ def _count_inliers(ref, img):
         return None
     if max(img.shape) < MIN_PHOTO_SIDE:
         return None
-    kp, des = cv2.SIFT_create(nfeatures=1500).detectAndCompute(img, None)
+    kp, des = _sift(img)
     if des is None or len(kp) < 8:
         return None
     pairs = cv2.BFMatcher().knnMatch(ref_des, des, k=2)
@@ -674,7 +681,7 @@ def _photo_inliers(listing, card):
         img = None
         for candidate_url in _large_image_urls(url):
             try:
-                img = _fetch_gray(candidate_url, 900)
+                img = _fetch_gray(candidate_url, 700)
                 break
             except Exception:
                 continue
