@@ -1,4 +1,4 @@
-# version: 2026-12-15 | bd9b2184
+# version: 2026-12-19 | 5f25b663
 """
 Flask app: search a Pokemon card by name/set/number/holo type, show its
 image, current lowest price+shipping per condition, and recent sales.
@@ -32,8 +32,10 @@ import pricing
 import saved
 import tcg_scraper
 import version
+import logging
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
 
 # Session-based login. Set APP_USERNAME and APP_PASSWORD (e.g. in
 # Northflank's runtime variables) to require a login for every page — this
