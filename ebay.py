@@ -1,4 +1,4 @@
-# version: 2026-12-16 | 7f55cdf9
+# version: 2026-12-19 | a350c6f6
 """
 ebay.py
 
@@ -767,6 +767,15 @@ def _pick_cheapest(listings, label="", card=None, audit=None):
     can't be found only win when no listing has a known cost.
     """
     pool = sorted(listings, key=lambda l: l["lowest_total"])
+
+    known_totals = [l["lowest_total"] for l in pool if l["shipping_known"]]
+    cap = min(known_totals) if known_totals else float("inf")
+    todo = [l.get("item_id") for l in pool
+            if not l["shipping_known"] and l["lowest_total"] <= cap][:MAX_SHIPPING_LOOKUPS]
+    if len(todo) > 1:
+        with ThreadPoolExecutor(max_workers=len(todo)) as ex:
+            list(ex.map(_item_shipping_usd, todo))
+
     unpriced, lookups = [], 0
     while pool and not pool[0]["shipping_known"] and lookups < MAX_SHIPPING_LOOKUPS:
         top = pool.pop(0)
@@ -847,6 +856,7 @@ def _search_condition_value(base, entry, language=tcg_scraper.DEFAULT_LANGUAGE):
 
 
 def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=None):
+    t0 = time.time()
     base = {
         "q": query,
         "category_ids": CCG_CATEGORY_ID,
@@ -870,10 +880,19 @@ def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=No
         succeeded = 0
         for entry in values:
             condition_values.setdefault(condition_bucket(entry["value"]), []).append(entry["value"])
+
+        def fetch(entry):
             try:
-                items = _search_condition_value(base, entry, language)
+                return entry, _search_condition_value(base, entry, language)
             except EbayError as e:
                 log.warning("eBay search for Card Condition %r failed: %s", entry["value"], e)
+                return entry, None
+
+        with ThreadPoolExecutor(max_workers=min(len(values), 6)) as ex:
+            fetched = list(ex.map(fetch, values))
+        log.info("eBay lookup: %d condition searches took %.1fs", len(values), time.time() - t0)
+        for entry, items in fetched:
+            if items is None:
                 continue
             succeeded += 1
             bucket = condition_bucket(entry["value"])
@@ -882,7 +901,10 @@ def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=No
                 if listing:
                     pools[bucket].append(listing)
         if succeeded:
+            t1 = time.time()
             by_condition, audit = _finalize(pools, card)
+            log.info("eBay lookup: shipping + photo check took %.1fs (%d photos compared)",
+                     time.time() - t1, len(audit))
             return {"by_condition": by_condition, "approximate": False, "query": query,
                     "condition_values": condition_values, "image_audit": audit}
 
@@ -891,7 +913,10 @@ def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=No
         listing = _item_to_listing(item, language, printing)
         if listing:
             pools[_classify_title(listing["title"])].append(listing)
+    t1 = time.time()
     by_condition, audit = _finalize(pools, card)
+    log.info("eBay lookup: shipping + photo check took %.1fs (%d photos compared)",
+             time.time() - t1, len(audit))
     return {"by_condition": by_condition, "approximate": True, "query": query,
             "condition_values": {}, "image_audit": audit}
 
