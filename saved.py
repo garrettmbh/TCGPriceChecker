@@ -1,4 +1,4 @@
-# version: 2026-12-15 | 106b633f
+# version: 2026-12-19 | 882b564f
 """
 saved.py
 
@@ -64,6 +64,20 @@ _HISTORY_SCHEMA = """CREATE TABLE IF NOT EXISTS price_history (
 _HISTORY_INDEX = "CREATE INDEX IF NOT EXISTS price_history_time ON price_history (checked_at)"
 _STATE_SCHEMA = "CREATE TABLE IF NOT EXISTS tracker_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 
+# Manual photo review of eBay listings: one row per product + eBay item. verdict is
+# 'approved' (the photo is this card) or 'rejected' (it isn't). snapshot is the listing
+# as JSON at review time, only used for display when eBay can't be reached. A row is
+# deleted once its listing has ended (see ebay.load_reviewed).
+_REVIEW_SCHEMA = """CREATE TABLE IF NOT EXISTS ebay_listing_reviews (
+    product_id  INTEGER NOT NULL,
+    item_id     TEXT    NOT NULL,
+    verdict     TEXT    NOT NULL,
+    cond        TEXT    NOT NULL DEFAULT '',
+    snapshot    TEXT    NOT NULL DEFAULT '{}',
+    reviewed_at TEXT    NOT NULL,
+    PRIMARY KEY (product_id, item_id)
+)"""
+
 _COPY_COLUMNS = ("username, product_id, name, set_name, number, rarity, set_id, "
                  "market_price, printing, language, saved_at")
 
@@ -115,6 +129,7 @@ def _connect():
                 _execute(conn, _HISTORY_SCHEMA)
                 _execute(conn, _HISTORY_INDEX)
                 _execute(conn, _STATE_SCHEMA)
+                _execute(conn, _REVIEW_SCHEMA)
                 conn.commit()
                 _migrate_primary_key(conn)
                 _initialized = True
@@ -250,6 +265,55 @@ def price_series(product_id, printing, language):
         rows = _execute(conn, sql, (int(product_id), _norm_printing(printing),
                                     language or "en")).fetchall()
     return [(r["checked_at"], r["cond"], r["lowest_total"]) for r in rows]
+
+
+# --- eBay listing reviews -------------------------------------------------------
+
+def get_reviews(product_id):
+    """Every stored review for a product, as dicts (item_id, verdict, cond, snapshot, reviewed_at)."""
+    with closing(_connect()) as conn:
+        rows = _execute(
+            conn,
+            f"SELECT item_id, verdict, cond, snapshot, reviewed_at FROM ebay_listing_reviews "
+            f"WHERE product_id = {_PH} ORDER BY reviewed_at",
+            (int(product_id),)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_review(product_id, item_id):
+    with closing(_connect()) as conn:
+        row = _execute(
+            conn,
+            f"SELECT item_id, verdict, cond FROM ebay_listing_reviews "
+            f"WHERE product_id = {_PH} AND item_id = {_PH}",
+            (int(product_id), item_id)).fetchone()
+    return dict(row) if row else None
+
+
+def set_review(product_id, item_id, verdict, cond="", snapshot="{}"):
+    """Insert a review, or flip the verdict of an existing one (its stored
+    condition and snapshot are kept)."""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with closing(_connect()) as conn:
+        _execute(
+            conn,
+            f"""INSERT INTO ebay_listing_reviews
+                (product_id, item_id, verdict, cond, snapshot, reviewed_at)
+                VALUES ({', '.join([_PH] * 6)})
+                ON CONFLICT (product_id, item_id) DO UPDATE
+                SET verdict = excluded.verdict, reviewed_at = excluded.reviewed_at""",
+            (int(product_id), item_id, verdict, cond or "", snapshot or "{}", now))
+        conn.commit()
+
+
+def delete_reviews(product_id, item_ids):
+    """Forget reviews whose listings have ended."""
+    with closing(_connect()) as conn:
+        for item_id in item_ids:
+            _execute(conn,
+                     f"DELETE FROM ebay_listing_reviews WHERE product_id = {_PH} AND item_id = {_PH}",
+                     (int(product_id), item_id))
+        conn.commit()
 
 
 def claim_run(min_interval_seconds):

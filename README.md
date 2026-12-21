@@ -1,4 +1,4 @@
-<!-- version: 2026-12-11 | 119b75b7 -->
+<!-- version: 2026-12-19 | 8324c017 -->
 # Pokémon Card Price Lookup
 
 Flask app: enter a card name (+ optional set, number, printing), see the
@@ -134,6 +134,23 @@ What to expect:
   the same language filter as TCGPlayer, applied to the listing title and
   description.
 - **Quota.** eBay's default is 5,000 calls/day per app.
+
+## eBay manual photo review
+
+Some eBay sellers attach the wrong photo, so a "lowest price" can really be a different card.
+The eBay tab now asks you instead of guessing:
+
+1. For each condition, the cheapest listing is compared with the median of the next three. If it is
+   more than 30% cheaper (`EBAY_OUTLIER_DISCOUNT`), it still shows as the lowest listing, but a large
+   copy of its first photo appears under its row with **Approve** and **Reject** buttons.
+2. Either button moves the photo into **Reviewed listings** (under the table, where the old photo
+   check list was). **Reject** drops the listing from the table and the next-cheapest takes its place.
+   In that section you can **Approve** a rejected listing to bring it back, or **Reject** an approved one.
+3. Verdicts are stored per card (table `ebay_listing_reviews`), so they apply every time the card is
+   opened. When a listing has sold or been removed (eBay's getItem says so), its verdict is deleted.
+
+The automatic OpenCV photo check below is no longer used by the app (it is still in `ebay.py` and the
+`check_photo*.py` scripts), so `EBAY_IMAGE_CHECK` has no effect on the results page.
 
 ## eBay photo check (optional)
 

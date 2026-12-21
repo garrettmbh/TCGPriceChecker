@@ -1,4 +1,4 @@
-# version: 2026-12-19 | a350c6f6
+# version: 2026-12-19 | 86295ab0
 """
 ebay.py
 
@@ -36,12 +36,14 @@ Configuration (environment variables):
 
 import base64
 import copy
+import json
 import logging
 import os
 import re
 import statistics
 import time
 import threading
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
@@ -126,7 +128,13 @@ def _printing_matches_title(title, printing):
 
 
 class EbayError(Exception):
-    pass
+    def __init__(self, message="", status=None):
+        super().__init__(message)
+        self.status = status  # HTTP status when the error came from an eBay response
+
+
+class EbayItemGone(EbayError):
+    """The listing has ended (sold out, delisted or expired)."""
 
 
 class EbayNotConfigured(EbayError):
@@ -215,7 +223,7 @@ def _api_get(url, params):
             message = resp.json()["errors"][0]["message"]
         except Exception:
             pass
-        raise EbayError(f"eBay search failed ({resp.status_code}): {message}")
+        raise EbayError(f"eBay search failed ({resp.status_code}): {message}", status=resp.status_code)
     return resp.json()
 
 
@@ -491,6 +499,9 @@ def _item_to_listing(item, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None)
         "seller_country": ((item.get("itemLocation") or {}).get("country") or "").upper(),
         "item_id": item.get("itemId"),
         "image_url": (item.get("image") or {}).get("imageUrl"),
+        # Bigger version of the first photo, for the manual photo review.
+        "image_large": _large_image_urls((item.get("image") or {}).get("imageUrl"))[0]
+                       if (item.get("image") or {}).get("imageUrl") else None,
     }
 
 
@@ -520,6 +531,133 @@ def _item_shipping_usd(item_id):
         _shipping_cache.clear()
     _shipping_cache[item_id] = {"ts": time.time(), "usd": usd}
     return usd
+
+
+# --- single items + manual photo review ----------------------------------------------
+#
+# A listing that is a price outlier (see _outlier_reference) is shown with its photo and
+# Approve / Reject buttons. Verdicts are stored per card in saved.py (table
+# ebay_listing_reviews) and passed in here as {item_id: "approved" | "rejected"}.
+# Rejected listings are left out of the lowest-listing pick; approved ones count normally.
+# A verdict is dropped as soon as its listing has ended, which is found by asking eBay for
+# the item (load_reviewed).
+
+_item_cache = {}  # item id -> {"ts": float, "item": dict, or None once the listing has ended}
+
+
+def _item_available(item):
+    """False when getItem says the listing can no longer be bought."""
+    avail = item.get("estimatedAvailabilities") or []
+    if avail and all((a.get("availabilityStatus") or "").upper() == "OUT_OF_STOCK" for a in avail):
+        return False
+    end = item.get("itemEndDate")
+    if end:
+        try:
+            when = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when < datetime.now(timezone.utc):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+def _get_item(item_id):
+    """
+    The full item from eBay's getItem (cached like the searches). Raises
+    EbayItemGone when eBay says the listing doesn't exist any more (HTTP 404) or
+    reports it sold out / ended; any other failure raises a plain EbayError.
+    """
+    hit = _item_cache.get(item_id)
+    if hit and (time.time() - hit["ts"]) < CACHE_TTL_SECONDS:
+        if hit["item"] is None:
+            raise EbayItemGone(f"listing {item_id} has ended")
+        return hit["item"]
+    try:
+        item = _api_get(ITEM_URL + item_id, {})
+    except EbayError as e:
+        if e.status == 404:
+            item = None
+        else:
+            raise
+    if item is not None and not _item_available(item):
+        item = None
+    if len(_item_cache) > 2000:
+        _item_cache.clear()
+    _item_cache[item_id] = {"ts": time.time(), "item": item}
+    if item is None:
+        raise EbayItemGone(f"listing {item_id} has ended")
+    return item
+
+
+def listing_snapshot(item_id, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None):
+    """The listing in the same shape the table uses, stored with a review so it can be
+    shown even if eBay can't be reached later. Raises EbayError."""
+    listing = _item_to_listing(_get_item(item_id), language, printing)
+    if listing is None:
+        raise EbayError("that listing is excluded by the page's filters (graded, wrong printing or language)")
+    listing["item_id"] = item_id
+    return listing
+
+
+def load_reviewed(reviews, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None):
+    """
+    reviews: rows from saved.get_reviews. Returns (entries, gone_ids):
+      entries  [{"item_id", "verdict", "condition", "listing"}, ...] for listings that are
+               still active, with fresh price/photo from eBay (or the stored snapshot if
+               eBay couldn't be reached right now)
+      gone_ids item ids whose listing has ended, for the caller to delete
+    """
+    if not reviews:
+        return [], []
+
+    def one(row):
+        try:
+            listing = _item_to_listing(_get_item(row["item_id"]), language, printing)
+        except EbayItemGone:
+            return row, None, True
+        except EbayError as e:
+            log.warning("Could not refresh reviewed listing %s (%s); using the stored copy",
+                        row["item_id"], e)
+            try:
+                listing = json.loads(row.get("snapshot") or "{}") or None
+            except ValueError:
+                listing = None
+        if listing is not None:
+            listing["item_id"] = row["item_id"]
+        return row, listing, False
+
+    with ThreadPoolExecutor(max_workers=min(len(reviews), 6)) as ex:
+        results = list(ex.map(one, reviews))
+    entries, gone = [], []
+    for row, listing, ended in results:
+        if ended:
+            gone.append(row["item_id"])
+        elif listing is not None:  # None = hidden by this view's filters (e.g. another printing)
+            entries.append({"item_id": row["item_id"], "verdict": row["verdict"],
+                            "condition": row.get("cond") or "", "listing": listing})
+    return entries, gone
+
+
+def _first_reviewed(ordered, reviews):
+    """
+    Walk the listings cheapest-first (rejected ones are already removed):
+      * approved           -> the winner
+      * not a price outlier -> the winner
+      * outlier, no verdict -> the winner for now, flagged needs_review so the page shows
+                              its photo with Approve / Reject buttons
+    """
+    for i, listing in enumerate(ordered):
+        if reviews.get(listing.get("item_id")) == "approved":
+            listing["review"] = "approved"
+            return listing
+        median = _outlier_reference(listing, ordered[i + 1:])
+        if median is not None:
+            listing["needs_review"] = True
+            listing["next_median"] = round(median, 2)
+        return listing
+    return None
 
 
 # --- photo check (price outliers only) -------------------------------------------
@@ -757,7 +895,7 @@ def _first_verified(ordered, label, card, audit):
     return None
 
 
-def _pick_cheapest(listings, label="", card=None, audit=None):
+def _pick_cheapest(listings, label="", card=None, audit=None, reviews=None):
     """
     The cheapest listing (price + shipping) from one condition's candidates.
     A listing whose shipping search didn't return is priced with $0 shipping at
@@ -766,6 +904,9 @@ def _pick_cheapest(listings, label="", card=None, audit=None):
     repeated until the front-runner has known shipping. Listings whose shipping
     can't be found only win when no listing has a known cost.
     """
+    if reviews is not None:
+        # Rejected listings are out, before any shipping lookups are spent on them.
+        listings = [l for l in listings if reviews.get(l.get("item_id")) != "rejected"]
     pool = sorted(listings, key=lambda l: l["lowest_total"])
 
     known_totals = [l["lowest_total"] for l in pool if l["shipping_known"]]
@@ -791,19 +932,22 @@ def _pick_cheapest(listings, label="", card=None, audit=None):
         pool.sort(key=lambda l: l["lowest_total"])
     known = [l for l in pool if l["shipping_known"]]
     ordered = sorted(known or (unpriced + pool), key=lambda l: l["lowest_total"])
+    if reviews is not None:
+        return _first_reviewed(ordered, reviews)  # manual review replaces the automatic photo check
     return _first_verified(ordered, label, card, audit)
 
 
-def _finalize(pools, card=None):
+def _finalize(pools, card=None, reviews=None):
     """
-    Picks the cheapest (photo-verified) listing per condition. Returns
-    (by_condition, audit), where audit lists every listing the photo check
-    looked at, so the results page can show what was excluded.
+    Picks the cheapest listing per condition. With `reviews` ({item_id: verdict}, possibly
+    empty) the manual review applies; without it the automatic photo check does. Returns
+    (by_condition, audit), where audit lists every listing the automatic photo check
+    looked at (always empty with manual review).
     """
     audit = []
     labels = list(pools)
     with ThreadPoolExecutor(max_workers=len(labels) or 1) as ex:
-        futures = {label: ex.submit(_pick_cheapest, pools[label], label, card, audit)
+        futures = {label: ex.submit(_pick_cheapest, pools[label], label, card, audit, reviews)
                    for label in labels}
         by_condition = {label: f.result() for label, f in futures.items()}
     audit.sort(key=lambda a: (CONDITION_ORDER.index(a["condition"]), a["listing"]["lowest_total"]))
@@ -855,7 +999,9 @@ def _search_condition_value(base, entry, language=tcg_scraper.DEFAULT_LANGUAGE):
     return _search(params, PER_CONDITION_LIMIT)
 
 
-def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=None):
+def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None):
+    """The search results per condition, before the winners are picked (that happens in
+    get_lowest_listings, so a review verdict takes effect without searching eBay again)."""
     t0 = time.time()
     base = {
         "q": query,
@@ -901,44 +1047,48 @@ def _lookup(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=No
                 if listing:
                     pools[bucket].append(listing)
         if succeeded:
-            t1 = time.time()
-            by_condition, audit = _finalize(pools, card)
-            log.info("eBay lookup: shipping + photo check took %.1fs (%d photos compared)",
-                     time.time() - t1, len(audit))
-            return {"by_condition": by_condition, "approximate": False, "query": query,
-                    "condition_values": condition_values, "image_audit": audit}
+            return {"pools": pools, "approximate": False, "query": query,
+                    "condition_values": condition_values}
 
     # Fallback: one price-sorted search, conditions guessed from titles.
     for item in _search(base, FALLBACK_LIMIT):
         listing = _item_to_listing(item, language, printing)
         if listing:
             pools[_classify_title(listing["title"])].append(listing)
-    t1 = time.time()
-    by_condition, audit = _finalize(pools, card)
-    log.info("eBay lookup: shipping + photo check took %.1fs (%d photos compared)",
-             time.time() - t1, len(audit))
-    return {"by_condition": by_condition, "approximate": True, "query": query,
-            "condition_values": {}, "image_audit": audit}
+    return {"pools": pools, "approximate": True, "query": query, "condition_values": {}}
 
 
-_cache = {}  # (marketplace, query, language) -> {"ts": float, "data": dict}
+_cache = {}  # (marketplace, query, language, printing) -> {"ts": float, "data": dict}
 
 
-def get_lowest_listings(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=None):
+def get_lowest_listings(query, language=tcg_scraper.DEFAULT_LANGUAGE, printing=None, card=None,
+                        reviews=None):
     """
     Returns {"by_condition": {label: listing-or-None}, "approximate": bool, "query": str,
              "condition_values": {label: [eBay's Card Condition wording]},
-             "image_audit": [one entry per listing the photo check looked at]}.
-    `card` (a dict with product_id) enables the photo check.
-    Raises EbayNotConfigured / EbayError. Cached for CACHE_TTL_SECONDS.
+             "image_audit": [one entry per listing the automatic photo check looked at]}.
+
+    reviews: {item_id: "approved" | "rejected"} switches on the manual photo review (an
+    empty dict is fine): rejected listings are skipped, and a price-outlier winner comes
+    back with needs_review=True until it has a verdict. Without it, `card` (a dict with
+    product_id) enables the automatic photo check instead.
+
+    The eBay searches are cached for CACHE_TTL_SECONDS; the winners are picked on every
+    call, so changing a verdict shows up immediately.
+    Raises EbayNotConfigured / EbayError.
     """
     if not is_configured():
         raise EbayNotConfigured("EBAY_CLIENT_ID / EBAY_CLIENT_SECRET are not set.")
     language = tcg_scraper.resolve_language(language)
-    key = (_marketplace(), query, language, printing, (card or {}).get("product_id"))
+    key = (_marketplace(), query, language, printing)
     hit = _cache.get(key)
     if hit and (time.time() - hit["ts"]) < CACHE_TTL_SECONDS:
-        return copy.deepcopy(hit["data"])
-    data = _lookup(query, language, printing, card)
-    _cache[key] = {"ts": time.time(), "data": copy.deepcopy(data)}
-    return data
+        raw = hit["data"]
+    else:
+        raw = _lookup(query, language, printing)
+        _cache[key] = {"ts": time.time(), "data": raw}
+    t1 = time.time()
+    by_condition, audit = _finalize(copy.deepcopy(raw["pools"]), card, reviews)
+    log.info("eBay lookup: picking winners took %.1fs (%d photos compared)", time.time() - t1, len(audit))
+    return {"by_condition": by_condition, "approximate": raw["approximate"], "query": raw["query"],
+            "condition_values": raw["condition_values"], "image_audit": audit}

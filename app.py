@@ -1,4 +1,4 @@
-# version: 2026-12-19 | 5f25b663
+# version: 2026-12-19 | 4534a76f
 """
 Flask app: search a Pokemon card by name/set/number/holo type, show its
 image, current lowest price+shipping per condition, and recent sales.
@@ -237,6 +237,9 @@ def _ebay_shell(product, language, printing=None):
                                name=product["name"], set_name=product.get("set_name") or "",
                                card_number=product["number"], language=language,
                                printing=printing or ""),
+        # POST target for the Approve / Reject buttons (language + printing ride in the query string).
+        ebay_review_url=url_for("card_ebay_review", product_id=product["product_id"],
+                                language=language, printing=printing or ""),
         ebay_query_text=query,
         ebay_search_url=ebay.search_url(query, language),
         ebay_condition_order=ebay.CONDITION_ORDER,
@@ -364,34 +367,78 @@ def card_ebay_panel(product_id):
     query = shell["ebay_query_text"]
 
     listings = {label: None for label in ebay.CONDITION_ORDER}
-    ebay_error, approximate, condition_values, audit = None, False, {}, []
+    ebay_error, approximate, condition_values = None, False, {}
+    reviewed = []
+    rate = pricing.get_usd_to_cad_rate()
     try:
-        data = ebay.get_lowest_listings(query, language, printing, candidate)
+        # Listings the user already approved / rejected for this card. Ones that have ended
+        # are forgotten here; the rest are shown in the "Reviewed listings" section.
+        try:
+            reviews = saved.get_reviews(product_id)
+        except Exception:
+            app.logger.exception("Could not read eBay listing reviews")  # the tab still works without them
+            reviews = []
+        reviewed, gone = ebay.load_reviewed(reviews, language, printing) if reviews else ([], [])
+        if gone:
+            saved.delete_reviews(product_id, gone)
+            reviews = [r for r in reviews if r["item_id"] not in gone]
+        verdicts = {r["item_id"]: r["verdict"] for r in reviews}
+
+        data = ebay.get_lowest_listings(query, language, printing, candidate, reviews=verdicts)
         listings, approximate = data["by_condition"], data["approximate"]
         condition_values = data.get("condition_values") or {}
-        audit = data.get("image_audit") or []
     except ebay.EbayNotConfigured:
         ebay_error = ("eBay isn't set up yet. Add the EBAY_CLIENT_ID and "
                       "EBAY_CLIENT_SECRET environment variables (see the README).")
     except ebay.EbayError as e:
         ebay_error = f"eBay lookup failed: {e}"
 
-    rate = pricing.get_usd_to_cad_rate()
     listings = pricing.enrich_listings(listings, rate, tax_rate_for=ebay.tax_rate_for_listing)
-    # Same Total (CAD + tax by seller country) the table shows, for the photo-check list.
-    for a in audit:
-        l = a["listing"]
-        tax = ebay.tax_rate_for_listing(l)
-        a["total"] = pricing.usd_to_totals(l["lowest_total"], rate, tax)["total"]
-        a["next_median_total"] = (pricing.usd_to_totals(a["next_median"], rate, tax)["total"]
-                                  if a.get("next_median") else None)
+    # Same Total (CAD + tax by seller country) as the table, for the review photo note
+    # and the reviewed section.
+    for l in listings.values():
+        if l and l.get("needs_review"):
+            tax = ebay.tax_rate_for_listing(l)
+            l["next_median_total"] = pricing.usd_to_totals(l["next_median"], rate, tax)["total"]
+    for r in reviewed:
+        l = r["listing"]
+        conv = pricing.usd_to_totals(l["lowest_total"], rate, ebay.tax_rate_for_listing(l))
+        l.update(usd=conv["usd"], cad=conv["cad"], total=conv["total"],
+                 tax_rate=ebay.tax_rate_for_listing(l))
+    reviewed.sort(key=lambda r: r["listing"]["total"])
 
     shell["sold_links"] = ebay.sold_search_urls(query, condition_values, language)
     return render_template(
         "_ebay_panel.html", loading=False, listings=listings, fx_rate=rate,
         ebay_error=ebay_error, ebay_approximate=approximate, language=language,
-        image_audit=audit, image_match_max=ebay.IMAGE_MISMATCH_MAX,
-        image_check_status=ebay.image_check_status(), **shell)
+        reviewed=reviewed, **shell)
+
+
+_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9|_-]{1,80}$")  # eBay ids look like v1|187950848427|0
+
+
+@app.route("/card/<int:product_id>/ebay/review", methods=["POST"])
+def card_ebay_review(product_id):
+    """Approve or reject one eBay listing's photo for this card. A new verdict is stored
+    with a copy of the listing; a repeat flips the stored one (Approve <-> Reject)."""
+    item_id = request.form.get("item_id", "").strip()
+    verdict = request.form.get("verdict", "").strip()
+    if not _ITEM_ID_RE.match(item_id) or verdict not in ("approved", "rejected"):
+        return jsonify(error="Bad request"), 400
+    language = tcg_scraper.resolve_language(request.args.get("language", ""))
+    printing = request.args.get("printing", "").strip() or None
+    if not saved.get_review(product_id, item_id):
+        try:
+            snapshot = ebay.listing_snapshot(item_id, language, printing)
+        except ebay.EbayItemGone:
+            return jsonify(error="That listing has ended."), 410
+        except ebay.EbayError as e:
+            return jsonify(error=str(e)), 502
+        saved.set_review(product_id, item_id, verdict,
+                         request.form.get("condition", "").strip()[:60], json.dumps(snapshot))
+    else:
+        saved.set_review(product_id, item_id, verdict)
+    return jsonify(ok=True, verdict=verdict)
 
 
 @app.route("/", methods=["GET"])

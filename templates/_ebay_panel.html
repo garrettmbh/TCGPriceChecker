@@ -1,4 +1,4 @@
-{# version: 2026-12-11 | f62e55a4 -#}
+{# version: 2026-12-19 | 7e4b690b -#}
 {# eBay tab content. Rendered twice: once with loading=True as the placeholder
    inside results.html, and again (loading=False) by /card/<id>/ebay, whose
    output the page swaps in when the background lookup finishes. #}
@@ -12,7 +12,7 @@
 </div>
 
 <h3 class="section-title">Lowest current listing (price + shipping)
-  <span class="info-icon" tabindex="0" title="USD = eBay item price + the lowest shipping the listing shows (a * means eBay showed no shipping cost, so $0.00 is assumed). Conditions are eBay's Card Condition. CAD = USD x the current exchange rate{% if fx_rate is defined %} ({{ '%.4f'|format(fx_rate) }}){% endif %}. Total = CAD + tax: 0% if the seller is in Japan, 13% otherwise. Only listings that ship to Canada are shown. Fan-made, proxy and custom listings are excluded.">?</span>
+  <span class="info-icon" tabindex="0" title="USD = eBay item price + the lowest shipping the listing shows (a * means eBay showed no shipping cost, so $0.00 is assumed). Conditions are eBay's Card Condition. CAD = USD x the current exchange rate{% if fx_rate is defined %} ({{ '%.4f'|format(fx_rate) }}){% endif %}. Total = CAD + tax: 0% if the seller is in Japan, 13% otherwise. Only listings that ship to Canada are shown. Fan-made, proxy and custom listings are excluded. A listing far cheaper than the next ones is shown with its photo so you can approve or reject it.">?</span>
 </h3>
 <table>
   <thead>
@@ -22,7 +22,7 @@
     {% for condition in ebay_condition_order %}
       {% set l = listings.get(condition) if listings else None %}
       {% set cc = 'cond-' ~ (condition.split(' /')[0]|lower|replace(' ', '-')) %}
-      <tr>
+      <tr{% if l and l.needs_review %} class="has-review"{% endif %}>
         <td class="{{ cc }}">{{ condition }}{% if l and l.url %} <a class="ext-link" href="{{ l.url }}" target="_blank" rel="noopener" title="{{ l.title }}">&#8599;</a>{% endif %}</td>
         {% if loading %}
           <td class="none loading" colspan="3">Loading&hellip;</td>
@@ -35,45 +35,76 @@
           <td class="none" colspan="3">No live listings</td>
         {% endif %}
       </tr>
+      {% if l and l.needs_review and not loading %}
+        {# Price outlier: check the photo before trusting it as the lowest listing. #}
+        <tr class="review-row">
+          <td colspan="4">
+            <div class="review-card">
+              {% if l.image_url or l.image_large %}
+                <img class="review-photo" src="{{ l.image_large or l.image_url }}" alt="Listing photo"
+                     data-fallback="{{ l.image_url or '' }}"
+                     onerror="if (this.dataset.fallback && this.src !== this.dataset.fallback) { this.src = this.dataset.fallback; } else { this.style.display = 'none'; }">
+              {% endif %}
+              <div class="review-side">
+                <div class="review-note">
+                  Much cheaper than the next listings{% if l.next_median_total %} (about ${{ "%.2f"|format(l.next_median_total) }}){% endif %}.
+                  Is this the card you searched for?
+                </div>
+                <div class="review-title">{{ l.title }}{% if l.url %} <a class="ext-link" href="{{ l.url }}" target="_blank" rel="noopener">Open listing &#8599;</a>{% endif %}</div>
+                <div class="review-actions">
+                  <button type="button" class="review-btn approve" data-review data-item-id="{{ l.item_id }}" data-verdict="approved" data-cond="{{ condition }}">Approve</button>
+                  <button type="button" class="review-btn reject" data-review data-item-id="{{ l.item_id }}" data-verdict="rejected" data-cond="{{ condition }}">Reject</button>
+                </div>
+              </div>
+            </div>
+          </td>
+        </tr>
+      {% endif %}
     {% endfor %}
   </tbody>
 </table>
 
-{% if image_check_status is defined and image_check_status != 'on' %}
-  <div class="notice">Photo check is {{ image_check_status }}.</div>
-{% endif %}
-{% if image_audit %}
-  {% set excluded = image_audit|selectattr('verdict', 'equalto', 'excluded')|list %}
-  {% set kept = image_audit|selectattr('verdict', 'equalto', 'kept')|list %}
-  <details class="notice" style="margin-bottom:16px">
-    <summary>Photo check: {{ excluded|length }} excluded, {{ kept|length }} kept, {{ image_audit|length - excluded|length - kept|length }} not checked</summary>
+{% if reviewed %}
+  {% set rejected = reviewed|selectattr('verdict', 'equalto', 'rejected')|list %}
+  {% set approved = reviewed|selectattr('verdict', 'equalto', 'approved')|list %}
+  <details class="notice review-box" style="margin-bottom:16px">
+    <summary>Reviewed listings: {{ approved|length }} approved, {{ rejected|length }} rejected</summary>
     <p style="font-size:.85em;opacity:.8;margin:8px 0">
-      Each condition's winner is listed. Only price outliers (the cheapest listing when it is well below the next few) get their first photo
-      compared with the TCGPlayer scan. <em>Matches</em> = keypoints that agree with the scan; at or below
-      {{ image_match_max }} counts as a different card, "?" means the photo couldn't be read (kept).
-      Totals are CAD + tax, like the table above.
+      Cheaper listings whose photo you checked. Approve a rejected one to bring it back into the table above,
+      or reject an approved one to drop it and use the next listing. Your choices are remembered for this card
+      until the listing sells or is removed. Totals are CAD + tax, like the table above.
     </p>
-    <table>
-      <thead>
-        <tr><th>Condition</th><th>Result</th><th>Total</th><th>Next listings</th><th>Matches</th><th>Open</th></tr>
-      </thead>
-      <tbody>
-        {% for a in image_audit %}
-          {% set cc = 'cond-' ~ (a.condition.split(' /')[0]|lower|replace(' ', '-')) %}
-          <tr>
-            <td class="{{ cc }}">{{ a.condition }}</td>
-            <td>{{ {'excluded': 'Excluded', 'kept': 'Kept', 'skipped': 'Not checked'}[a.verdict] }}</td>
-            <td class="total-value">${{ "%.2f"|format(a.total) }}</td>
-            <td>{% if a.next_median_total %}~${{ "%.2f"|format(a.next_median_total) }}{% else %}&mdash;{% endif %}</td>
-            <td>{% if a.verdict == 'skipped' %}<span style="font-size:.85em;opacity:.8">{{ a.reason }}</span>{% else %}{{ a.inliers if a.inliers is not none else '?' }}{% endif %}</td>
-            <td>
-              {% if a.listing.url %}<a href="{{ a.listing.url }}" target="_blank" rel="noopener" title="{{ a.listing.title }}">Listing &#8599;</a>{% endif %}
-              {% if a.listing.image_url %}&middot; <a href="{{ a.listing.image_url }}" target="_blank" rel="noopener">Photo &#8599;</a>{% endif %}
-            </td>
-          </tr>
+    {% for heading, group in [('Rejected', rejected), ('Approved', approved)] %}
+      {% if group %}
+        <h4 class="review-heading">{{ heading }}</h4>
+        {% for r in group %}
+          {% set l = r.listing %}
+          {% set cc = 'cond-' ~ (r.condition.split(' /')[0]|lower|replace(' ', '-')) if r.condition else '' %}
+          <div class="reviewed-item">
+            {% if l.image_url or l.image_large %}
+              <a href="{{ l.url or '#' }}" target="_blank" rel="noopener">
+                <img class="reviewed-photo" src="{{ l.image_large or l.image_url }}" alt="Listing photo"
+                     data-fallback="{{ l.image_url or '' }}"
+                     onerror="if (this.dataset.fallback && this.src !== this.dataset.fallback) { this.src = this.dataset.fallback; } else { this.style.display = 'none'; }">
+              </a>
+            {% endif %}
+            <div class="reviewed-info">
+              <div><span class="{{ cc }}">{{ r.condition or 'Condition unknown' }}</span>
+                &middot; <strong class="total-value">${{ "%.2f"|format(l.total) }}</strong>
+                <span style="font-size:.8em;opacity:.7">({{ l.seller_country or '?' }}, {{ ((l.tax_rate - 1) * 100)|round|int }}% tax)</span></div>
+              <div class="review-title">{{ l.title }}{% if l.url %} <a class="ext-link" href="{{ l.url }}" target="_blank" rel="noopener">&#8599;</a>{% endif %}</div>
+              <div class="review-actions">
+                {% if r.verdict == 'rejected' %}
+                  <button type="button" class="review-btn approve" data-review data-item-id="{{ r.item_id }}" data-verdict="approved" data-cond="{{ r.condition }}">Approve</button>
+                {% else %}
+                  <button type="button" class="review-btn reject" data-review data-item-id="{{ r.item_id }}" data-verdict="rejected" data-cond="{{ r.condition }}">Reject</button>
+                {% endif %}
+              </div>
+            </div>
+          </div>
         {% endfor %}
-      </tbody>
-    </table>
+      {% endif %}
+    {% endfor %}
   </details>
 {% endif %}
 
