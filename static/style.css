@@ -1,4 +1,4 @@
-/* version: 2026-12-15 | add46f86 */
+/* version: 2026-12-19 | 2bd5a135 */
 :root {
   --bg: #0f1115;
   --card: #171a21;
@@ -411,3 +411,30 @@ label.option-btn input:focus-visible + span { outline: 2px solid var(--accent); 
 .ph-legend { display: flex; justify-content: center; gap: 8px; margin-top: 8px; }
 .ph-btn { margin: 0; padding: 5px 12px; min-width: 44px; border: 1px solid; border-radius: 6px;
   font-size: .8rem; font-weight: 600; background: transparent; cursor: pointer; }
+
+/* eBay manual photo review: the flagged listing's photo under its row, and the reviewed section.
+   The photo is sized by height (about 8 table rows) and sits on the left; text and buttons are
+   right-aligned beside it. */
+:root { --review-photo-h: 280px; }
+tr.has-review > td { border-bottom: none; }
+.review-row > td { padding-top: 0; background: rgba(244,185,66,.07); }
+.review-card, .reviewed-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.review-card { padding: 4px 0 8px; }
+.review-photo, .reviewed-photo { flex: none; display: block; height: var(--review-photo-h); width: auto;
+  max-width: 55%; object-fit: contain; object-position: left top; border-radius: 6px; background: #0d0f13; }
+.review-side, .reviewed-info { flex: 1 1 0; min-width: 0; min-height: var(--review-photo-h); display: flex;
+  flex-direction: column; align-items: flex-end; justify-content: space-between; gap: 8px; text-align: right; }
+.review-note { font-size: .85rem; color: var(--accent); }
+.review-title { font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+.review-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: auto; }
+.review-btn { margin: 0; padding: 9px 16px; border-radius: 6px; font-size: .9rem; color: #fff; }
+.review-btn.approve { background: #2f9e44; }
+.review-btn.reject { background: #e03131; }
+.review-btn:disabled { opacity: .5; cursor: default; }
+#ebay-content.busy { opacity: .6; }
+.review-heading { margin: 14px 0 4px; font-size: .85rem; color: var(--text); }
+.reviewed-item { padding: 10px 0; border-top: 1px solid var(--border); }
+.reviewed-info { font-size: .88rem; }
+@media (max-width: 480px) { :root { --review-photo-h: 220px; } }
+.reviewed-item > a { flex: none; display: block; max-width: 55%; }
+.reviewed-photo { max-width: 100%; }

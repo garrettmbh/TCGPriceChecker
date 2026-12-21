@@ -1,4 +1,4 @@
-{# version: 2026-12-15 | db763e97 -#}
+{# version: 2026-12-19 | a1cd6d4a -#}
 <!doctype html>
 <html lang="en">
 <head>
@@ -74,7 +74,7 @@
 
     <div id="panel-ebay" {% if tab != 'ebay' %}hidden{% endif %}>
       {# Shows "Loading…" in each row until the background fetch below replaces it. #}
-      <div id="ebay-content" data-url="{{ ebay_panel_url }}">
+      <div id="ebay-content" data-url="{{ ebay_panel_url }}" data-review-url="{{ ebay_review_url }}">
         {% with loading=True, listings=None %}{% include "_ebay_panel.html" %}{% endwith %}
       </div>
     </div>
@@ -130,13 +130,19 @@
       // replace it when this returns, whether or not the tab is open.
       var box = document.getElementById("ebay-content");
       function loadEbay() {
-        fetch(box.dataset.url, { credentials: "same-origin" })
+        return fetch(box.dataset.url, { credentials: "same-origin" })
           .then(function (r) {
             if (r.redirected) { location.reload(); return null; }  // session expired -> login page
             if (!r.ok) throw new Error("HTTP " + r.status);
             return r.text();
           })
-          .then(function (html) { if (html !== null) box.innerHTML = html; })
+          .then(function (html) {
+            if (html === null) return;
+            // The swap would close the "Reviewed listings" section; keep it as the user left it.
+            var wasOpen = !!box.querySelector("details.review-box[open]");
+            box.innerHTML = html;
+            if (wasOpen) { var d = box.querySelector("details.review-box"); if (d) d.open = true; }
+          })
           .catch(function () {
             box.querySelectorAll(".loading").forEach(function (td) { td.textContent = "Unavailable"; });
             box.insertAdjacentHTML("afterbegin",
@@ -149,6 +155,34 @@
             });
           });
       }
+
+      // Approve / Reject on an eBay listing's photo. The server stores the verdict, then the
+      // panel is fetched again so the listing moves between the table and the reviewed section.
+      box.addEventListener("click", function (e) {
+        var btn = e.target.closest ? e.target.closest("[data-review]") : null;
+        if (!btn) return;
+        e.preventDefault();
+        var body = new URLSearchParams({
+          item_id: btn.dataset.itemId, verdict: btn.dataset.verdict, condition: btn.dataset.cond || ""
+        });
+        var buttons = box.querySelectorAll("[data-review]");
+        buttons.forEach(function (b) { b.disabled = true; });
+        box.classList.add("busy");
+        fetch(box.dataset.reviewUrl, { method: "POST", body: body, credentials: "same-origin" })
+          .then(function (r) {
+            if (r.redirected) { location.reload(); return null; }  // session expired -> login page
+            if (r.status === 410) { alert("That listing has ended."); return true; }
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
+          })
+          .then(function (j) { if (j) return loadEbay(); })
+          .catch(function () {
+            alert("Couldn't save your choice. Please try again.");
+            buttons.forEach(function (b) { b.disabled = false; });
+          })
+          .then(function () { box.classList.remove("busy"); });
+      });
+
       loadEbay();
 
       // Same idea for the TCGPlayer panel. The card header, tabs and save
